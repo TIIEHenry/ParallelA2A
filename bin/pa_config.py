@@ -53,6 +53,9 @@ DEFAULTS: dict = {
         # announce 上报的 state 含这些字串之一时不再续租：交付后忘了 release 的令牌
         # 不该被待命循环的心跳永久续下去，让它按租约自然到期。
         "noRenewStates": ["待交付", "已交付", "待命"],
+        # journal.jsonl 超过这个字节数就轮转（保留最近三份）；一个车道的信箱最多留这么多条，超了丢最旧。
+        "journalMaxBytes": 20971520,
+        "mailMaxPerLane": 200,
         # 相对仓库根；空串表示 <laneDir>/broker-state
         "stateDir": "",
     },
@@ -72,6 +75,23 @@ DEFAULTS: dict = {
                            ".go", ".rs", ".java", ".kt", ".c", ".h", ".cpp", ".toml"],
     },
 }
+
+
+# 归属表里「一行归属」长什么样：首列是反引号包着的车道号（后面可跟说明），第二列是路径条目。
+# 定义放在这里而不是 ownership.py 里，因为点名（roster.py）也要按同一个形状认出「有哪些车道」。
+# 两处各写一份正则的话，谁改了表的形状就会有一处先漂，而漂掉的那处不会报错——它只会少认出
+# 几个车道，于是点名把没起来的窗口算成「不在花名册里」，静默漏报。
+OWNERSHIP_ROW_RE = re.compile(r"^\|\s*`([^`]+)`[^|]*\|(.+)\|\s*$")
+
+
+def ownership_rows(text: str, lane_pattern: str):
+    """逐行产出 (车道号, 第二列原文)。首列不匹配车道号形状的行不是归属行——
+    协作规则里的令牌表首列也是反引号，靠这一条把它排除掉。"""
+    lane_re = re.compile(lane_pattern)
+    for line in text.splitlines():
+        m = OWNERSHIP_ROW_RE.match(line)
+        if m and lane_re.match(m.group(1)):
+            yield m.group(1), m.group(2)
 
 
 def repo_root(start: Path | None = None) -> Path:
@@ -120,11 +140,15 @@ def find_config(root: Path) -> Path | None:
             return cand
     # 自定义 laneDir：有限深度（两层）里找自证的那一份。深度足够覆盖 `coord/` 与
     # `dev/parallel/` 这类布局；更深的目录请用 PARALLEL_CONFIG 显式指定。
-    for pattern in ("*/parallel.json", "*/*/parallel.json"):
-        for cand in sorted(root.glob(pattern)):
-            if _declares_own_dir(cand, root):
-                return cand
-    return None
+    # 多份自证时不能默取字母序第一份：install-hook 的 pin_config 走的是这条路，钉错文件
+    # 比没钉更糟。与 find_config_in_revision 同样的零 / 一 / 多逻辑。
+    found = [cand for pattern in ("*/parallel.json", "*/*/parallel.json")
+             for cand in sorted(root.glob(pattern)) if _declares_own_dir(cand, root)]
+    if len(found) > 1:
+        rels = [c.relative_to(root).as_posix() for c in found]
+        raise AmbiguousConfigError(f"工作区有多份自证的 parallel.json，无法选择：{rels}。"
+                                   f"用 {ENV_CONFIG} 指明，或删掉多余的那份。")
+    return found[0] if found else None
 
 
 def _git_blob(root: Path, revision: str, rel: str) -> str | None:

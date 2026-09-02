@@ -1,5 +1,45 @@
 # 变更记录
 
+## 未发布
+
+**多模型交叉审查修复**（A 权限链对抗 · Composer；B agent 可执行性 · Grok；C 系统级故障模型 · Codex；D 工程化与可移植 · Grok；E agentchat · Composer 静态审）。每条先复现再修；审查者的误报核过后未动。**升级方式**同 0.2.1；macOS 用户此前根本装不上，见 D 第一条。
+
+*系统级（切面 C）*
+- **双 broker 分裂脑**：同一状态目录起两份实例（端口不同也行：G 重启时旧进程被终端挪到后台没死透）会把同一张令牌发给两个车道，并互相用旧内存视图覆盖对方刚落盘的状态——已 ack 的消息复活。状态目录里 `broker.lock` 上 `flock`，第二份拒绝启动并说出谁在占。
+- **墙钟跳变**：租约、认领过期、心跳 idle 全用 `time.time()`，NTP 校时 / 休眠恢复往前一跳，活着的持有者无声丢令牌、所有未 ack 认领同时重投。改为稳定时钟（monotonic + 启动时偏移）；自检把 `time.time` 前拨一小时验证租约仍在。
+- **`a2a poll` 被挪到后台却没被杀**：printf 成功、ack 照发，消息在 broker 侧走完正常生命周期而 agent 一个字没看到。`a2a poll` 打印前先在 `<stateDir>/poll-log/` 落副本（每车道 50 份），待命循环执行稿要求「上一轮 poll 被挪后台就先看这里」。
+- **无界增长**：`journal.jsonl` 按大小轮转（`broker.journalMaxBytes` 默认 20MB，留三份），`mail.sent` 不记正文；信箱每车道上限 `broker.mailMaxPerLane`（默认 200），超了丢最旧、留流水、警告发信方。
+- **SIGPIPE 翻案**：一次拦截列几百个越界路径、读端 `| head` 提前关闭，python 在打印途中被信号杀死、退出码 141、`guard.sh` 按「闸判不了」放行——判定已作出却被翻成放行。SIGPIPE 忽略、stdout 包一层吞 `BrokenPipeError`、fd 1 转 `/dev/null`，退出码保持 10；自检用 2500 个越界路径 + `| head -1` 钉住，对照旧版确认有区分力。
+- `index.lock` 撞车的分辨（退出码 128 + 钩子没跑 vs 退出码 1 + `==> ownership-gate（拦截）`）写进协作规则 §8 与故障排查——此前 agent 会把撞车当成拦截去加 `GUARD=off`。
+
+*agent 可执行性（切面 B，全部是「文档让我做错事」）*
+- **`a2a poll 90秒`**：注释里的「90 秒」被抄进 argv，broker 的 `float()` 在 try 外面、连接被拆，客户端报退出码 3「broker 不可用」，文档接着叫它降级走文件——broker 好着，全场节奏被一个车道单方面拆掉。broker 侧非法 `waitSeconds` 现在是 `FAILED`；`a2a` 侧秒数不是数字直接退出码 2。
+- **§0 第 5 步无条件 `cp` 台账**：用户每开一个窗口都会再说「你的职责是 X」，agent 再走 §0，把已有台账覆盖成空白模板。改为「没有才建」。
+- **§0 让新车道自拟职责文件**，而 `职责/**` 归仲裁车道、闸会拦提交。改为发消息申请、按总表先干。
+- **干活循环里没有 `announce`**：处方是「做一步 → 划台账 → poll」，而 `poll` 不刷心跳、令牌靠心跳续租——严格照做 20 分钟就被判睡着、令牌被 `break`。循环改为 `announce … [令牌] → poll`，速查卡同步。
+- **主路径不指向执行稿**：SKILL 场景 B 与 §0 收尾只说「进入 §4.1」，§4.1 又把 `待命循环.md` 定义成「agent 停了再 @」；按概要走会在「交付后开口汇报」「poll 用默认 30 秒预算被挪后台」「阻塞时向用户报告」三处结束回合。§0 与 §4.1 现在都写「打开待命循环.md 照做」，`block_until_ms: 100000` 写进 §4.1，§4「向用户报告」限定为未进待命循环时。
+- **两个交付态互相打**：工作车道 `announce 待交付` 两秒后按 §4.1 切成 `已交付`，而仲裁车道靠「待交付」挑跑集成测试的时机。明确：`待交付` 停到仲裁回「测试绿」再切 `已交付`；手册加「绿了就通知车道切状态」。
+- broker `holdingUnannounced` 的 advice 在交付 / 待命状态下说「还在用就带上」，与执行稿「不要带、去 release」相反——这些状态下现在只说 release。`notRenewed` 文案「状态含」改「状态为」。`--no-ack` 时 advice 不再说「a2a 自动做」，`a2a` 侧 stderr 提醒自己 ack。
+- 仲裁手册裁决表「临时归属申请」有两行、第一行漏了 `guard.sh grant`；删第一行。速查卡「G 在文件里批了才动」改为「回复批准且 `grants.json` 已进 HEAD」。§4.1「不许连续两次零产出」与执行稿对齐；§4「有界等待」明确只有 `acquire` 排队一种；SKILL 场景 B 不再写死 `dev/parallel`。
+
+*工程化与可移植（切面 D）*
+- **macOS 上闸静默失效**：`readlink -f` 在 BSD readlink 上失败，被内层 `$(...)` 吞掉，`HERE` 变成当前目录，`python3 "$HERE/ownership.py"` 找不到，闸按「闸判不了」放行。三处改为 `dirname + cd + pwd`；`selftest.sh` 的 `env -u` 改为 `PARALLEL_LANE=`。
+- **`init.py` 目标是仓库子目录时**只警告不拒绝，装完配置对工具不可见。现在拒绝并给出「仓库根 + `--lane-dir 子路径`」的正确命令；深于两层的 `--lane-dir` 警告改为「装钩子时带 `PARALLEL_CONFIG` 钉进 git config」。
+- 无 `--force` 重跑覆盖 `.cursor/rules/…mdc` 与车道 `.gitignore`（与文档相反）；`link` 装过再 `--mode copy` 即使 `--force` 也 `SameFileError`；`AGENTS.md` 用项目名子串判「已接入」。三处都修，标记改为 `<!-- ParallelA2A:bootstrap -->`。
+- 工作区配置发现遇多份自证 `parallel.json` 默取字母序第一份、`install-hook` 会钉错；改为零 / 一 / 多逻辑，多份报错。`a2a` 读配置失败不再静默用默认值。
+
+*权限链（切面 A，落在无意误操作范围内的三条）*
+- **共用索引留毒**：`git rm --cached` / `git add` 别人的文件后带路径提交自己的，那条删除留在共用索引里，下一个不带路径提交的人会把它带走。hook 在部分提交时顺带看真索引，有别人的暂存改动就提醒（不拦）并给出 `git restore --staged -- <路径>`。
+- `--no-verify`、`git rm --cached` 别人的文件进 §6 禁止清单。`lint` 对含 `[` `?` 的归属条目提示 fnmatch 语义。
+- 其余（`--no-verify` / 删钩子 / `PARALLEL_LANE=G` 冒充 / 自己 `git config` 钉配置 / `reset --hard` 后授权复活）与 `GUARD=off` 同为显式动作，属既定威胁模型之外，不修。
+
+*agentchat（切面 E）*
+- `extend --quota -N` 把房间总额度减到 0 会变成「不限额」；现在拒绝减到 0 以下。
+- `append` 先写消息行再存 meta，进程死在两步之间下一条会重号；改为先存 meta 再写行，最坏留一个空号。
+- 审查另报的「read 游标越过未展示消息」在工作副本里已由并行的 agentchat 改动修掉，「主持操作无鉴权」同理。
+
+自检：归属闸 105 → 118，broker 18 → 22。
+
 ## 0.2.1 · 2026-09-02
 
 broker 三项：投递从「读后即删」改为 claim → ack；心跳可续租；强拆可加管理令牌。**升级方式**：`broker.py` 与 `a2a` 必须一起升级（`copy` 模式重跑 `init.py`，`link` 模式自动）——旧 `a2a poll` 不会 ack，对新 broker 来说每条消息都会每 `ackSeconds` 重投一次。升级后重启 broker。

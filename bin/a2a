@@ -9,7 +9,10 @@
 #   PARALLEL_ADMIN_TOKEN  broker 启用了管理令牌时 `a2a break` 要带的值（只有起 broker 的窗口有）
 set -uo pipefail
 
-HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# 不用 readlink -f：macOS 自带的 BSD readlink 没有 -f，失败被内层 $(...) 吞掉后 dirname 得到 "."，
+# HERE 就成了当前目录，python3 "$HERE/ownership.py" 找不到文件，闸按「闸判不了」放行——静默失效。
+# dirname + cd + pwd 对 copy 和 link（bin 目录本身是符号链接）两种模式都能找到兄弟文件。
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LANE="${PARALLEL_LANE:-}"
 
 die() { echo "a2a: $*" >&2; exit 2; }
@@ -26,9 +29,16 @@ print(cfg.data["laneDir"])
 print(cfg.arbiter)
 print("、".join(cfg.tokens))
 print(cfg.data["project"])
+print(cfg.state_dir)
 PY
 }
-{ read -r BROKER; read -r LANE_DIR; read -r ARBITER; read -r TOKENS; read -r PROJECT; } < <(read_cfg 2>/dev/null || printf '%s\n' "http://127.0.0.1:8765" "dev/parallel" "G" "" "")
+CFG_ERR="$(mktemp)"
+{ read -r BROKER; read -r LANE_DIR; read -r ARBITER; read -r TOKENS; read -r PROJECT; read -r STATE_DIR; } < <(read_cfg 2>"$CFG_ERR" || printf '%s\n' "http://127.0.0.1:8765" "dev/parallel" "G" "" "" "")
+# 配置读不出来时不能静默用默认值：那会把请求发给 8765 上别的项目的 broker、或让 announce 没有 project 字段。
+if [[ -s "$CFG_ERR" ]]; then
+  echo "a2a: 读 parallel.json 失败，按默认值继续（broker=$BROKER）：$(grep -E 'Error|错误|无法' "$CFG_ERR" | tail -1)" >&2
+fi
+rm -f "$CFG_ERR"
 BROKER="${PARALLEL_BROKER:-$BROKER}"
 
 # broker 是加速层不是必需层：连不上就降级走文件，绝不阻塞车道，也绝不自己去起 broker。
@@ -54,6 +64,12 @@ need_lane() {
 # 是否是配置里的令牌名（TOKENS 是「、」分隔的一行；用整串匹配，IFS 不能拆多字节分隔符）
 is_token() {
   [[ -n "$1" && "、$TOKENS、" == *"、$1、"* ]]
+}
+
+# 秒数参数必须是非负整数。文档注释里的「90 秒」会被 agent 抄成 "90秒" 传进来；
+# 曾经它一路到 broker 把那次连接拆掉，客户端报退出码 3「broker 不可用」，文档接着叫它降级走文件。
+need_seconds() {
+  [[ "$1" =~ ^[0-9]+$ ]] || die "秒数「$1」不是数字。写 90，不要写 90秒 / 90s。"
 }
 
 # 发一条 SendMessage，把 Task 里的 state 与 payload 打平输出
@@ -122,6 +138,7 @@ case "$cmd" in
     need_lane
     token="${1:?用法: a2a acquire <令牌> [等待秒数] [理由]}"
     wait_s="${2:-0}"; reason="${3:-}"
+    need_seconds "$wait_s"
     rpc "$(mkdata lane.token.acquire "lane=$LANE" "token=$token" "waitSeconds=$wait_s" "reason=$reason")"
     ;;
   release)
@@ -153,10 +170,23 @@ case "$cmd" in
     for arg in "$@"; do
       case "$arg" in --no-ack) auto_ack=0 ;; *) wait_s="$arg" ;; esac
     done
+    need_seconds "$wait_s"
     out="$(rpc "$(mkdata lane.mail.poll "lane=$LANE" "waitSeconds=$wait_s")")"; code=$?
     [[ $code -eq 0 ]] || { [[ -n "$out" ]] && printf '%s\n' "$out"; exit $code; }
+    # 打印之前先落一份本地副本。终端工具把 poll 挪到后台却没杀掉时，printf 照样成功、ack 照样发出，
+    # 而没有任何窗口读到这份输出——消息在 broker 侧走完了正常生命周期，一次都没被 agent 看见。
+    # 副本放在状态目录下，待命循环执行稿要求「上一轮 poll 若被挪到后台，先看这里」。
+    if [[ -n "$STATE_DIR" && "$out" == *'"count": '[1-9]* ]]; then
+      logdir="$STATE_DIR/poll-log"; mkdir -p "$logdir" 2>/dev/null && {
+        printf '%s\n' "$out" > "$logdir/$LANE-$(date +%Y%m%dT%H%M%S)-$$.json"
+        ls -1t "$logdir"/"$LANE"-*.json 2>/dev/null | tail -n +51 | xargs -r rm -f   # 每车道留最近 50 份
+      }
+    fi
     printf '%s\n' "$out"
-    [[ $auto_ack -eq 1 ]] || exit 0
+    if [[ $auto_ack -eq 0 ]]; then
+      echo "a2a: --no-ack：这批消息尚未确认，处理完要 a2a ack <claimId,…>，否则 ackSeconds 后重投。" >&2
+      exit 0
+    fi
     claims="$(printf '%s' "$out" | python3 -c '
 import json, sys
 raw = sys.stdin.read()

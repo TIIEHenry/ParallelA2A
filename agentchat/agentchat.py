@@ -171,9 +171,11 @@ class Room:
         if system:
             msg["system"] = True
         self.dir.mkdir(parents=True, exist_ok=True)
+        # 先落 meta（seq 已加一）再追加消息行：反过来的话，进程死在写完行、存 meta 之前，
+        # 下一条会再分到同一个 seq，按 seq 推进的游标就会漏掉或重放一条。现在的顺序最坏只留一个空号。
+        self.save(meta)
         with self.msg_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(msg, ensure_ascii=False) + "\n")
-        self.save(meta)
         return msg
 
     def touch(self, meta: dict, who: str) -> dict:
@@ -840,6 +842,9 @@ def _apply_budget(room: Room, meta: dict, minutes: float, quota: int, from_now: 
                 rec["bonus"] = rec.get("bonus", 0) + quota
                 bits.append(f"{who} 额度 {quota:+d}（现在共 {quota_of(meta, who)}，余 {quota_left(meta, who)}）")
         else:
+            if meta["quota"] + quota <= 0:
+                # 0 在这里表示「不限额」：把 12 减成 0 会让全员发言不再受限，和「收回额度」正相反。
+                die(f"每人额度只有 {meta['quota']}，减 {-quota} 会到 0 以下（0 = 不限额）。要收回某人的用 --to。")
             meta["quota"] = meta["quota"] + quota
             bits.append(f"每人额度 {quota:+d}")
     _reset_warning(room, meta)

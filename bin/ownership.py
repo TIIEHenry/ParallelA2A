@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import fnmatch
+import io
 import os
 import re
 import signal
@@ -47,8 +48,52 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pa_config  # noqa: E402
 
-# 像普通 Unix 工具那样对待管道被提前关闭（`… | head -3`）：静默退出，不吐 BrokenPipeError 回溯。
-signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+class _PipeSafeStdout(io.TextIOBase):
+    """输出管道被提前关掉（`… 2>&1 | head`）时静默吞掉后续输出，**退出码不变**。
+
+    曾经这里把 SIGPIPE 设回默认：一次拦截若要列出几百个越界路径、读端提前关闭，python 在打印
+    拦截文案途中被信号杀死，退出码 141，guard.sh 按「闸判不了」放行——判定已经作出，被一个
+    信号翻案成放行。现在 SIGPIPE 忽略，write 抛 BrokenPipeError 时标记死亡、后续写入丢弃，
+    sys.exit(EXIT_BLOCK) 照常执行。少几行文案，不少一次拦截。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.dead = False
+
+    def _die(self) -> None:
+        self.dead = True
+        # 把 fd 1 指到 /dev/null：解释器退出时还会再 flush 一次底层缓冲，那次若再抛
+        # BrokenPipeError，Python 会把退出码改成 120——又是一次「判定被翻案」。
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        except OSError:
+            pass
+
+    def write(self, text: str) -> int:
+        if self.dead:
+            return len(text)
+        try:
+            return self._inner.write(text)
+        except BrokenPipeError:
+            self._die()
+            return len(text)
+
+    def flush(self) -> None:
+        if self.dead:
+            return
+        try:
+            self._inner.flush()
+        except BrokenPipeError:
+            self._die()
+
+    @property
+    def encoding(self):
+        return getattr(self._inner, "encoding", "utf-8")
+
+
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+sys.stdout = _PipeSafeStdout(sys.stdout)  # type: ignore[assignment]
 
 EXIT_BLOCK = 10   # 唯一表示「拦截」的退出码。1 留给 Python 未捕获异常，见模块文档。
 
@@ -134,7 +179,7 @@ ARBITER_PER_FILE_BLOCKS: bool = bool(OWN.get("arbiterPerFileBlocks", False))
 SOURCE_SUFFIXES = tuple(OWN.get("sourceSuffixes") or [])
 
 UNOWNED = "未认领"
-ROW_RE = re.compile(r"^\|\s*`([^`]+)`[^|]*\|(.+)\|\s*$")
+# 归属行的形状定义在 pa_config.ownership_rows 里，与点名（roster.py）共用一份。
 CODE_SPAN_RE = re.compile(r"`([^`]+)`")
 LANE_ID_RE = re.compile(CFG["laneIdPattern"])
 
@@ -218,13 +263,7 @@ def parse_table() -> dict[str, list[str]]:
     if AUTHORITY_AT_HEAD and RULES.is_file() and RULES.read_text(encoding="utf-8") != text:
         # 对仲裁车道是「记得提交」，对别的车道是「你改了也没用」。
         print("==> ownership-gate：归属表有未提交改动，本次按 HEAD 里已提交的版本判定")
-    for line in text.splitlines():
-        m = ROW_RE.match(line)
-        if not m:
-            continue
-        lane, cell = m.group(1), m.group(2)
-        if not LANE_ID_RE.match(lane):
-            continue
+    for lane, cell in pa_config.ownership_rows(text, CFG["laneIdPattern"]):
         entries: list[str] = []
         inherited = ""
         for span in CODE_SPAN_RE.findall(cell):
@@ -307,6 +346,33 @@ def hits_of(path: str) -> tuple[list[str], list[str]]:
 
 
 RESOLVED: dict[str, list[str]] = {p: hits_of(p)[0] for p in staged}
+
+
+def warn_shared_index_pollution() -> None:
+    """部分提交（git commit -- 路径）时钩子看到的是临时索引；共用的真索引里可能还躺着本车道
+    误 add / rm --cached / chmod 的**别人的**路径。它们不在本次提交里，闸拦不到，但下一个不带
+    路径提交的人会把它们带走——比如把 G 的文件整个删掉。这里只提醒，不拦：拦的话拦错了人。"""
+    if not (HOOK and LANE and os.environ.get("GIT_INDEX_FILE")):
+        return
+    env = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
+    proc = subprocess.run(["git", "diff", "--cached", "--name-only", "--no-renames", "-z"],
+                          cwd=ROOT, env=env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return
+    extra = [p for p in proc.stdout.split("\0") if p and p not in staged]
+    foreign = [p for p in extra if LANE not in hits_of(p)[0]]
+    if not foreign:
+        return
+    print(f"==> ownership-gate：共用索引里还有 {len(foreign)} 个不属于 `{LANE}` 的暂存改动，不在本次提交里：")
+    for p in sorted(foreign)[:10]:
+        print(f"      {p}")
+    if len(foreign) > 10:
+        print(f"      …… 另 {len(foreign) - 10} 个")
+    print("    若是你 add / rm --cached 的，放回去：git restore --staged -- <路径>（只碰索引，不碰工作区）。")
+    print("    若是别人正在暂存的，不用管。")
+
+
+warn_shared_index_pollution()
 
 # —— §3.1 临时归属：把授权直接写进 canonical owner ——
 #
@@ -483,6 +549,14 @@ if LINT:
             owned_count += 1
             if len(hit) > 1:
                 decidable_overlap += 1
+    # fnmatch 把 [ ] 当字符类、? 当单字符：表里写 `file[0].txt` 匹配的是 file0.txt 而不是那个
+    # 带方括号的文件名。不是绕过，是维护者直觉和闸不一致——只提示，不影响退出码。
+    glob_chars = [(lane, pat) for lane, pats in owners.items() for pat in pats if "[" in pat or "?" in pat]
+    if glob_chars:
+        print()
+        print(f"    提示：{len(glob_chars)} 条归属条目含 fnmatch 元字符 `[` 或 `?`，它们不是字面文件名：")
+        for lane, pat in glob_chars[:10]:
+            print(f"      {lane}: {pat}")
     print()
     if not ambiguous:
         print(f"    已判定归属的 {owned_count} 个文件不存在 canonical owner 歧义。")

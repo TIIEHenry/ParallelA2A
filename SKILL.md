@@ -33,10 +33,10 @@ description: 多个 AI 窗口共用同一个仓库、同一个分支并行开发
 这是车道分派。**不要反问，不要在这里读本文件的其余部分**——立刻打开目标仓库的 `dev/parallel/协作规则.md`（车道目录以该仓库 `parallel.json` 的 `laneDir` 为准），按其 §0 六步自举。核心纪律三句话：
 
 - 只写归属表分给你那一行的路径，范围外一个字节都不许改。
-- 跨车道的事走文件（`dev/parallel/消息/`）或 broker（`a2a send`），投完即走，绝不阻塞等待别人。
+- 跨车道的事走文件（`<laneDir>/消息/`）或 broker（`a2a send`），投完即走，绝不阻塞等待别人。
 - 提交只用 `git commit -m "…" -- <自己的路径>`；禁止 `git add -A` / `git add .` / `git commit -a`；绝不 `stash` / `checkout` / `reset` / `restore` / `clean`。
 
-broker 客户端：`export PARALLEL_LANE=<车道号>`，`alias a2a="$(git rev-parse --show-toplevel)/dev/parallel/bin/a2a"`。退出码 3 表示 broker 不在，按规则 §5.1 降级走文件，不要重试，不要自己启动 broker。
+broker 客户端：`export PARALLEL_LANE=<车道号>`，`alias a2a="$(git rev-parse --show-toplevel)/<laneDir>/bin/a2a"`（`<laneDir>` 读仓库 `parallel.json`，默认 `dev/parallel`；下文的 `dev/parallel/` 都指它）。退出码 3 表示 broker 不在，按规则 §5.1 降级走文件，不要重试，不要自己启动 broker。
 
 交付后不下线：进入协作规则 §4.1 的待命循环（`a2a announce` + `a2a poll 90`）。
 

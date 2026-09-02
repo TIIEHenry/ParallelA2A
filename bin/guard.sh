@@ -18,7 +18,10 @@
 # 逃生口 PARALLEL_GUARD=off——一道会把人锁在门外又没人能开门的闸比没有闸更糟。
 set -euo pipefail
 
-HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# 不用 readlink -f：macOS 自带的 BSD readlink 没有 -f，失败被内层 $(...) 吞掉后 dirname 得到 "."，
+# HERE 就成了当前目录，python3 "$HERE/ownership.py" 找不到文件，闸按「闸判不了」放行——静默失效。
+# dirname + cd + pwd 对 copy 和 link（bin 目录本身是符号链接）两种模式都能找到兄弟文件。
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 main() {
     local mode="${1:-review}"

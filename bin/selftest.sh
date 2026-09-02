@@ -22,7 +22,10 @@
 # 已经有四个缺陷是靠真 git mv、真坏配置、真并发客户端才暴露出来的。
 set -euo pipefail
 
-HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# 不用 readlink -f：macOS 自带的 BSD readlink 没有 -f，失败被内层 $(...) 吞掉后 dirname 得到 "."，
+# HERE 就成了当前目录，python3 "$HERE/ownership.py" 找不到文件，闸按「闸判不了」放行——静默失效。
+# dirname + cd + pwd 对 copy 和 link（bin 目录本身是符号链接）两种模式都能找到兄弟文件。
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="$HERE/guard.sh"
 
 TMP=""
@@ -108,7 +111,7 @@ main() {
         done
         local out code
         if [ "$lane" = "-" ]; then
-            out="$(env -u PARALLEL_LANE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+            out="$(PARALLEL_LANE= bash "$GUARD" hook 2>&1)" && code=0 || code=$?
         elif [ "$lane" = "off" ]; then
             out="$(PARALLEL_GUARD=off PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
         else
@@ -249,11 +252,23 @@ main() {
     out="$(bash "$scratch/stubgate/guard.sh" hook 2>&1)" && code=0 || code=$?
     check "退出码 127（python3 不在 PATH）→ 放行并报警" 0 "闸判不了" "$code" "$out"
 
+    # —— 输出管道被提前关掉不能把拦截翻成放行：暂存 400 个越界路径让拦截文案远超管道缓冲，
+    #     读端只取一行就关。曾经 python 被 SIGPIPE 杀死、退出码 141、guard.sh 按「闸判不了」放行。
+    fresh
+    # 2500 个越界路径，每个打两行 ~80 字节 → 约 400KB 文案，远超 64KB 管道缓冲，写端必然撞 EPIPE
+    for i in $(seq 1 2500); do
+        git update-index --add --cacheinfo "100644,$blob,docs/big/some-long-directory-name/another-level/file-$i.md"
+    done
+    set +o pipefail
+    PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>/dev/null | head -1 >/dev/null; rc="${PIPESTATUS[0]}"
+    set -o pipefail
+    check "拦截文案被 | head 截断时退出码仍是拦截" 1 "" "$rc" "(见退出码)"
+
     # —— review 档恒返 0：拦不拦只由 hook 决定，否则 verify 会被短路掉 ——
     fresh
     git update-index --add --cacheinfo "100644,$blob,docs/design.md"
     git update-index --add --cacheinfo "100644,$blob,Tools/check.sh"
-    out="$(env -u PARALLEL_LANE bash "$GUARD" review 2>&1)" && code=0 || code=$?
+    out="$(PARALLEL_LANE= bash "$GUARD" review 2>&1)" && code=0 || code=$?
     check "review 档未设车道跨车道也返 0" 0 "横跨" "$code" "$out"
     out="$(PARALLEL_LANE=I-CORE bash "$GUARD" review 2>&1)" && code=0 || code=$?
     check "review 档越界也返 0" 0 "不属于" "$code" "$out"
@@ -577,6 +592,22 @@ import json;print(json.load(open('dev/parallel/grants.json'))['grants'][0]['id']
     git read-tree HEAD
     run_case_dirty "别的车道伪造 trailer 不能消费我的授权" I-CORE 0 "全部在 \`I-CORE\` 的归属内" "$target"
 
+    # 共用索引留毒：I-CI 误 `git rm --cached` 了 G 的文件，再带路径提交自己的。本次提交没问题，
+    # 但闸要提醒真索引里还躺着别人的暂存改动。只有真的 `git commit -- 路径` 才会设 GIT_INDEX_FILE，
+    # 所以这例要装上 pre-commit 钩子跑一次真提交。
+    fresh
+    mkdir -p Tools && printf 'ci\n' > Tools/check.sh && git add Tools/check.sh && git commit -q -m "有 Tools/check.sh"
+    git rm -q --cached docs/README.md
+    printf 'ci2\n' > Tools/check.sh
+    bash "$GUARD" install-hook >/dev/null
+    out="$(PARALLEL_LANE=I-CI git commit -q -m "只提交自己的" -- Tools/check.sh 2>&1)" && code=0 || code=$?
+    rm -f "$(git rev-parse --git-dir)/hooks/pre-commit"
+    check "带路径提交放行但提醒共用索引里有别人的暂存改动" 0 "共用索引里还有 1 个不属于" "$code" "$out"
+    check "提醒里点名了那个路径" 0 "docs/README.md" "$code" "$out"
+    [ -f docs/README.md ] && git ls-tree HEAD docs/README.md | grep -q README \
+        && echo "  OK   别人的文件没有被这次提交删掉" \
+        || { echo "  失败 docs/README.md 被带走了"; failures=$((failures + 1)); }
+
     # 硬规则优先于授权：仲裁车道不能授出自己都没有的权限
     fresh
     bash "$GUARD" grant I-CORE ./.github/workflows/ci.yml --reason "试图越过硬规则" >/dev/null
@@ -731,6 +762,41 @@ print('project=%s' % json.load(open('$quoted/dev/parallel/parallel.json'))['proj
     check "非法仲裁车道号被拒" 1 "不是合法车道号" "$code" "$out"
     out="$(python3 "$HERE/init.py" "$quoted" --lane-dir '../outside' 2>&1)" && code=0 || code=$?
     check "越出仓库的 lane-dir 被拒" 1 "必须是仓库内的相对路径" "$code" "$out"
+
+    # 装在仓库子目录里 → 配置对工具不可见，必须拒绝而不是警告
+    mkdir -p "$quoted/packages/foo"
+    out="$(python3 "$HERE/init.py" "$quoted/packages/foo" 2>&1)" && code=0 || code=$?
+    check "目标不是仓库根时拒绝并给出正确写法" 1 "--lane-dir packages/foo" "$code" "$out"
+
+    # AGENTS.md 里出现过项目名子串不等于已接入：靠标记判断
+    local mention="$1/mention"
+    mkdir -p "$mention" && (cd "$mention" && git init -q)
+    printf '# 须知\n\n我们评估过 ParallelA2A 并否决了它。\n' > "$mention/AGENTS.md"
+    python3 "$HERE/init.py" "$mention" >/dev/null 2>&1
+    out="$(cat "$mention/AGENTS.md")"
+    check "AGENTS.md 只提到项目名时仍追加自举片段" 0 "ParallelA2A:bootstrap" 0 "$out"
+    check "AGENTS.md 原有内容保留" 0 "并否决了它" 0 "$out"
+    python3 "$HERE/init.py" "$mention" >/dev/null 2>&1
+    [ "$(grep -c 'ParallelA2A:bootstrap' "$mention/AGENTS.md")" = 1 ] \
+        && echo "  OK   重跑不重复追加片段" \
+        || { echo "  失败 重跑后片段被追加了两次"; failures=$((failures + 1)); }
+
+    # 无 --force 重跑不覆盖 Cursor 规则与车道 .gitignore；link → copy 需要 --force 且不再 SameFileError
+    printf '\nUSER-LINE\n' >> "$mention/.cursor/rules/parallel-lane-bootstrap.mdc"
+    printf 'USER-IGNORE\n' >> "$mention/dev/parallel/.gitignore"
+    python3 "$HERE/init.py" "$mention" >/dev/null 2>&1
+    check "无 --force 重跑保留用户改过的 Cursor 规则" 0 "USER-LINE" 0 "$(cat "$mention/.cursor/rules/parallel-lane-bootstrap.mdc")"
+    check "无 --force 重跑保留用户改过的车道 .gitignore" 0 "USER-IGNORE" 0 "$(cat "$mention/dev/parallel/.gitignore")"
+    local linked="$1/linked"
+    mkdir -p "$linked" && (cd "$linked" && git init -q)
+    python3 "$HERE/init.py" "$linked" --mode link >/dev/null 2>&1
+    out="$(python3 "$HERE/init.py" "$linked" --mode copy 2>&1)" && code=0 || code=$?
+    check "link 装过的仓库无 --force 改 copy 时保留链接" 0 "保留已有符号链接" "$code" "$out"
+    out="$(python3 "$HERE/init.py" "$linked" --mode copy --force 2>&1)" && code=0 || code=$?
+    check "link → copy 加 --force 不再 SameFileError" 0 "拆掉符号链接" "$code" "$out"
+    [ -f "$linked/dev/parallel/bin/a2a" ] && [ ! -L "$linked/dev/parallel/bin" ] \
+        && echo "  OK   改成 copy 后 bin 是真目录" \
+        || { echo "  失败 改成 copy 后 bin 不是真目录"; failures=$((failures + 1)); }
 }
 
 main "$@"

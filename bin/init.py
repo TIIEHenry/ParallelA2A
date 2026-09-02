@@ -36,7 +36,9 @@ from pathlib import Path
 LIB = Path(__file__).resolve().parent.parent
 BIN = LIB / "bin"
 TEMPLATES = LIB / "templates"
-MARKER = "ParallelA2A"
+# 判断 AGENTS.md 是否已含自举片段用的标记。不能用项目名子串：一份写着「我们评估过 ParallelA2A
+# 并否决了它」的 AGENTS.md 会被当成已接入而跳过追加，且 --force 也补不上。
+MARKER = "<!-- ParallelA2A:bootstrap -->"
 
 # 刻意不含 init.py：它靠 `__file__.parent.parent` 找 templates/，拷进目标仓库的
 # <laneDir>/bin/ 之后那个位置是 <laneDir>/，模板不在那儿。用仓库内那份升级会先撞
@@ -83,8 +85,10 @@ def check_args(project: str, lane_dir: str, arbiter: str, tokens: list[str]) -> 
     if Path(lane_dir).is_absolute() or ".." in Path(lane_dir).parts:
         sys.exit(f"--lane-dir 「{lane_dir}」必须是仓库内的相对路径，且不含 ..")
     if len(Path(lane_dir).parts) > 2:
-        print(f"警告：--lane-dir 「{lane_dir}」深于两层，配置自动发现覆盖不到。"
-              f"各车道需要 export PARALLEL_CONFIG={lane_dir}/parallel.json。")
+        print(f"警告：--lane-dir 「{lane_dir}」深于两层，配置自动发现覆盖不到（门禁档也不看 PARALLEL_CONFIG）。"
+              f"装钩子时必须带着它把路径钉进 git config：\n"
+              f"  PARALLEL_CONFIG={lane_dir}/parallel.json bash {lane_dir}/bin/guard.sh install-hook\n"
+              f"  a2a / broker 各窗口仍需 export PARALLEL_CONFIG={lane_dir}/parallel.json。")
     if not tokens:
         print("提示：未配置令牌（--tokens 为空）。没有令牌时协作规则 §5 整节不适用。")
     for t in tokens:
@@ -167,8 +171,15 @@ class Installer:
                            capture_output=True, text=True)
         if r.returncode != 0:
             print(f"警告：{self.root} 不是 git 仓库。归属闸与提交纪律都依赖 git，建议先 git init。")
-        elif Path(r.stdout.strip()) != self.root:
-            print(f"警告：{self.root} 不是仓库根（根在 {r.stdout.strip()}）。车道目录会相对这里创建。")
+        elif Path(r.stdout.strip()).resolve() != self.root:
+            # 装在子目录里的配置对工具是不可见的：pa_config 的根永远是 git toplevel，写进
+            # parallel.json 的 laneDir 是相对目标目录的，自证规则拿它和相对仓库根的路径比，永远对不上。
+            # 结果是「装成功了，但 broker / a2a / 闸全当没接入」。曾经这里只是一句警告。
+            top = r.stdout.strip()
+            sys.exit(f"目标 {self.root} 不是仓库根（根在 {top}）。\n"
+                     f"  配置发现以仓库根为基准，装在子目录里的 parallel.json 找不到，工具会静默用默认值。\n"
+                     f"  请在仓库根接入，并用 --lane-dir 指定子路径，例如：\n"
+                     f"    python3 init.py {top} --lane-dir {self.root.relative_to(Path(top).resolve()).as_posix()}/dev/parallel")
 
     def install_tools(self) -> None:
         dst = self.root / self.a2a_dir_rel
@@ -188,6 +199,15 @@ class Installer:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.symlink_to(BIN, target_is_directory=True)
             return
+        if dst.is_symlink():
+            # link 模式装过的仓库：目标是指向本库 bin/ 的符号链接，直接 copy2 会拷到同一个 inode
+            # （SameFileError）。要改回 copy 必须先拆链接，而拆链接是 --force 级的动作。
+            if not self.force:
+                self.log(f"保留已有符号链接 {self.a2a_dir_rel}（当前是 link 模式；--force 才改成 copy）")
+                return
+            self.log(f"拆掉符号链接 {self.a2a_dir_rel}，改为拷贝")
+            if not self.dry:
+                dst.unlink()
         self.mkdir(self.a2a_dir_rel)
         for name in TOOL_FILES:
             src = BIN / name
@@ -202,7 +222,7 @@ class Installer:
         for sub in ("职责", "车道", "消息"):
             self.mkdir(f"{ld}/{sub}")
         self.write(f"{ld}/parallel.json", self.template("parallel.json"))
-        self.write(f"{ld}/.gitignore", "broker-state/\n__pycache__/\n", overwrite=True)
+        self.write(f"{ld}/.gitignore", "broker-state/\n__pycache__/\n")   # 用户可能加过行，跟 --force 走
         self.write(f"{ld}/协作规则.md", self.template("协作规则.md"))
         self.write(f"{ld}/待命循环.md", self.template("待命循环.md"))
         self.write(f"{ld}/车道/_模板.md", self.template("车道/_模板.md"))
@@ -223,8 +243,8 @@ class Installer:
                 if not self.dry:
                     agents.write_text(existing.rstrip("\n") + "\n\n" + snippet, encoding="utf-8")
         else:
-            self.write("AGENTS.md", f"# {self.ctx['PROJECT']} · AI 代理须知\n\n" + snippet, overwrite=True)
-        self.write(".cursor/rules/parallel-lane-bootstrap.mdc", self.template("cursor-rule.mdc"), overwrite=True)
+            self.write("AGENTS.md", f"# {self.ctx['PROJECT']} · AI 代理须知\n\n" + snippet)
+        self.write(".cursor/rules/parallel-lane-bootstrap.mdc", self.template("cursor-rule.mdc"))
 
     def next_steps(self) -> None:
         ld, a2a, arb = self.lane_dir_rel, self.a2a_dir_rel, self.arbiter

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hmac
 import json
 import os
@@ -73,6 +74,31 @@ class Broker:
         self.state_dir = state_dir or cfg.state_dir
         self.state_file = self.state_dir / "broker-state.json"
         self.journal_file = self.state_dir / "journal.jsonl"
+        self.journal_max_bytes: int = int(b.get("journalMaxBytes") or 20 * 1024 * 1024)
+        self.mail_max_per_lane: int = int(b.get("mailMaxPerLane") or 200)
+
+        # 时长类判断（租约、认领、心跳 idle）用「稳定时钟」：monotonic 加一个启动时定下的偏移，
+        # 数值像 epoch（能落盘、能跨重启比较），但进程活着期间 NTP 校时 / 休眠恢复的墙钟跳变
+        # 不会让活着的持有者无声丢令牌，也不会让所有未 ack 的认领同时「过期」重投。
+        # 重启后偏移重算——跨重启的跳变仍会影响，那是可接受的边界。展示字段仍用墙钟。
+        self._mono_offset = time.time() - time.monotonic()
+
+        # 同一状态目录只能有一个 broker：两份实例各有各的内存视图，会把同一张令牌发给两个车道，
+        # 还会互相用旧视图覆盖对方刚落盘的状态（已 ack 的消息复活）。端口不同也拦不住这件事。
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self._lock_fh = open(self.state_dir / "broker.lock", "a+")
+        try:
+            fcntl.flock(self._lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._lock_fh.seek(0)
+            holder = self._lock_fh.read().strip() or "未知进程"
+            raise RuntimeError(
+                f"状态目录 {self.state_dir} 已被另一个 broker 占用（{holder}）。"
+                f"每个状态目录只能起一份；若旧进程是被终端挪到后台没死透，先杀掉它。")
+        self._lock_fh.seek(0)
+        self._lock_fh.truncate()
+        self._lock_fh.write(f"pid {os.getpid()} since {now_iso()}\n")
+        self._lock_fh.flush()
 
         self.cv = threading.Condition()
         self.tokens: dict[str, dict] = {}
@@ -80,6 +106,18 @@ class Broker:
         self.mailboxes: dict[str, list[dict]] = {}
         self.lanes: dict[str, dict] = {}
         self._load()
+
+    def _now(self) -> float:
+        """稳定时钟（见 __init__）。所有租约 / 认领 / 心跳的时刻与比较都用它。"""
+        return time.monotonic() + self._mono_offset
+
+    def close(self) -> None:
+        """释放单实例锁。进程退出时内核会自动释放；这里给同进程内「模拟重启」的自检用。"""
+        try:
+            fcntl.flock(self._lock_fh, fcntl.LOCK_UN)
+            self._lock_fh.close()
+        except (OSError, ValueError):
+            pass
 
     # ---------- 持久化 ----------
 
@@ -114,6 +152,17 @@ class Broker:
         流水是事后排查用的，不是找回消息的主路径。"""
         self.state_dir.mkdir(parents=True, exist_ok=True)
         line = json.dumps({"at": now_iso(), "kind": kind, **detail}, ensure_ascii=False)
+        # 按大小轮转，保留最近三份。13 个车道每 90 秒一次带令牌的心跳 + 消息流，6 小时就是
+        # 上万行；只追加不轮转的话它会一直长到有人注意到磁盘。
+        try:
+            if self.journal_file.is_file() and self.journal_file.stat().st_size >= self.journal_max_bytes:
+                for i in (2, 1):
+                    src = self.journal_file.with_suffix(f".{i}.jsonl")
+                    if src.is_file():
+                        os.replace(src, self.journal_file.with_suffix(f".{i + 1}.jsonl"))
+                os.replace(self.journal_file, self.journal_file.with_suffix(".1.jsonl"))
+        except OSError:
+            pass
         with self.journal_file.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
 
@@ -121,7 +170,7 @@ class Broker:
 
     def _expire_stale(self) -> None:
         """租约到期即回收：持有者的窗口可能已经关掉，不能让令牌永久卡死。"""
-        now = time.time()
+        now = self._now()
         expired = False
         for name, held in list(self.tokens.items()):
             if held.get("expiresAt", 0) <= now:
@@ -165,7 +214,7 @@ class Broker:
                                       "expiresAt": held["expiresIso"]}
                     # 仲裁点：空闲且排在队首才发放，保证 FIFO 公平且同刻只有一个赢家
                     if held is None and queue and queue[0] is ticket:
-                        expires_epoch = time.time() + lease_s
+                        expires_epoch = self._now() + lease_s
                         self.tokens[token] = {
                             "holder": lane,
                             "reason": reason,
@@ -198,7 +247,7 @@ class Broker:
                     # 令牌明明已经空出来了，排队的人还要一直睡到自己超时才发现。
                     wake = remaining
                     if held is not None:
-                        wake = min(wake, max(held["expiresAt"] - time.time(), 0.01))
+                        wake = min(wake, max(held["expiresAt"] - self._now(), 0.01))
                     self.cv.wait(wake)
             finally:
                 # 异常路径也要退票，否则队首被幽灵占住会拖死后面所有等待者
@@ -211,7 +260,7 @@ class Broker:
         if span <= 0:
             span = self.lease_default
         held["leaseSeconds"] = span
-        held["expiresAt"] = time.time() + span
+        held["expiresAt"] = self._now() + span
         held["expiresIso"] = _iso(held["expiresAt"])
 
     def _drop_ticket(self, queue: list[dict], ticket: dict) -> None:
@@ -295,19 +344,33 @@ class Broker:
             "ref": blocking_ref,
             "at": now_iso(),
         }
+        dropped: list[dict] = []
         with self.cv:
-            self.mailboxes.setdefault(to, []).append(item)
+            box = self.mailboxes.setdefault(to, [])
+            box.append(item)
+            # 收件车道的窗口可能早就关了、永远不会再 poll：信箱只有 ack 能删，不设上限就无限长。
+            # 超过上限丢最旧的，journal 留一行；正在被读（已认领未 ack）的也一样丢——它没人 ack。
+            while len(box) > self.mail_max_per_lane:
+                dropped.append(box.pop(0))
             self._persist()
-            self._journal("mail.sent", item)
+            # journal 不记 body：正文留在 state 里够用，journal 是流水不是归档。
+            self._journal("mail.sent", {k: v for k, v in item.items() if k != "body"} | {"bodyChars": len(body or "")})
+            for old in dropped:
+                self._journal("mail.dropped", {"lane": to, "messageId": old["messageId"], "subject": old.get("subject"),
+                                               "reason": f"信箱超过 {self.mail_max_per_lane} 条，丢最旧"})
             self.cv.notify_all()
-            depth = len(self.mailboxes[to])
+            depth = len(box)
             awake = self._seconds_since_seen(to)
-        return DONE, {
+        out = {
             "messageId": message_id,
             "queueDepth": depth,
             "recipientLastSeenSeconds": awake,
             "advice": "已投递。立刻回到自己的活上，不要在这里等。",
         }
+        if dropped:
+            out["dropped"] = len(dropped)
+            out["warning"] = f"收件车道 {to} 的信箱已满（{self.mail_max_per_lane}），丢了最旧的 {len(dropped)} 条——它多半早就不在了，别再往这儿发。"
+        return DONE, out
 
     # 投递语义是 claim → ack，不是读后即删。
     # 曾经 poll 在返回 HTTP 响应之前就清空并落盘了信箱：curl 在那一刻断开（终端工具把命令
@@ -335,7 +398,7 @@ class Broker:
         deadline = time.monotonic() + min(wait_s, self.max_wait)
         with self.cv:
             while True:
-                now = time.time()
+                now = self._now()
                 box = self.mailboxes.get(lane) or []
                 visible = [it for it in box if self._claim_visible(it, now)]
                 if visible:
@@ -354,7 +417,8 @@ class Broker:
                     return DONE, {
                         "messages": out, "count": len(out), "redelivered": redelivered,
                         "ackWithinSeconds": int(self.ack_seconds),
-                        "advice": "读完后用每条的 claimId ack（a2a 自动做）。不 ack 的消息会在 ackWithinSeconds 后重投。",
+                        "advice": "读完后用每条的 claimId ack。a2a poll 默认打印后自动 ack；用了 --no-ack 就要自己 a2a ack。"
+                                  "不 ack 的消息会在 ackWithinSeconds 后重投。",
                     }
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -389,7 +453,7 @@ class Broker:
         已认领未 ack 的也列出来（带 claimed 字段），这样能看见「有一条正被谁读着」。
         不给 claimId——peek 完不能直接 ack，否则 peek 就成了消费。"""
         with self.cv:
-            now = time.time()
+            now = self._now()
             box = [dict(self._public(it), claimed=not self._claim_visible(it, now))
                    for it in (self.mailboxes.get(lane) or [])]
             return DONE, {"messages": box, "count": len(box)}
@@ -409,7 +473,7 @@ class Broker:
         rec = self.lanes.get(lane)
         if not rec:
             return None
-        return int(time.time() - rec.get("lastSeenEpoch", 0))
+        return int(self._now() - rec.get("lastSeenEpoch", 0))
 
     def lane_announce(self, lane: str, state: str, note: str, held_tokens: list[str]) -> tuple[str, dict]:
         if not lane:
@@ -419,7 +483,7 @@ class Broker:
                 "state": state,
                 "note": note,
                 "lastSeen": now_iso(),
-                "lastSeenEpoch": time.time(),
+                "lastSeenEpoch": self._now(),
             }
             # 心跳顺带续租，但只续客户端点名的、且确实由本车道持有的。
             # 「顺带续租所有持有的令牌」不行：交付后忘了 release、又进了待命循环，
@@ -441,7 +505,7 @@ class Broker:
                 elif held["holder"] != lane:
                     not_renewed[name] = f"持有者是 {held['holder']}"
                 elif stop:
-                    not_renewed[name] = f"状态含「{stop}」，不续租；仍握着就 release 掉"
+                    not_renewed[name] = f"状态为「{stop}」，不续租；仍握着就 release 掉"
                 else:
                     self._renew(held)
                     renewed.append(name)
@@ -457,15 +521,21 @@ class Broker:
             silent = [n for n, h in self.tokens.items() if h["holder"] == lane and n not in (held_tokens or [])]
             if silent:
                 out["holdingUnannounced"] = silent
-                out["advice"] = ("你还握着这些令牌但没在 announce 里点名，它们不会被续租。"
-                                 "还在用就带上（a2a announce <状态> <备注> <令牌>…），用完了就 release。")
+                # 交付 / 待命状态下不存在「还在用」：这时唯一正确的动作是 release。
+                # 曾经这里对所有状态都说「还在用就带上」，待命循环里的 agent 会照做，令牌一直挡着别人。
+                if stop:
+                    out["advice"] = (f"你状态是「{stop}」却还握着这些令牌。待命 / 交付后不该持有令牌，"
+                                     f"立刻 a2a release；不要在 announce 里点名它们。")
+                else:
+                    out["advice"] = ("你还握着这些令牌但没在 announce 里点名，它们不会被续租。"
+                                     "还在用就带上（a2a announce <状态> <备注> <令牌>…），用完了就 release。")
             return DONE, out
 
     def lane_list(self) -> tuple[str, dict]:
         with self.cv:
             out = {}
             for lane, rec in self.lanes.items():
-                idle = int(time.time() - rec.get("lastSeenEpoch", 0))
+                idle = int(self._now() - rec.get("lastSeenEpoch", 0))
                 out[lane] = {
                     "state": rec.get("state"),
                     "note": rec.get("note"),
@@ -573,8 +643,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") != RPC_PATH:
             self._send_json(404, {"error": f"JSON-RPC 端点在 {RPC_PATH}"})
             return
-        length = int(self.headers.get("Content-Length") or 0)
         try:
+            length = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
             self._send_json(200, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
@@ -601,16 +671,27 @@ class Handler(BaseHTTPRequestHandler):
 
         config = params.get("configuration") or {}
         # 规范 §3.2.2：returnImmediately 未给时默认阻塞。data.waitSeconds 显式覆盖。
-        if "waitSeconds" in data:
-            wait_s = float(data["waitSeconds"])
-        else:
-            wait_s = 0.0 if config.get("returnImmediately") else float(self.broker.cfg["broker"]["defaultBlockingWait"])
+        # 非法值（"90秒"、None）在这里就要变成 FAILED，不能抛到 do_POST 外面把连接拆掉——
+        # 拆掉连接客户端看到的是「broker 不可用」退出码 3，文档接着叫它降级走文件、不要重试。
+        wait_s = 0.0
+        wait_error: str | None = None
+        try:
+            if "waitSeconds" in data:
+                wait_s = float(data["waitSeconds"])
+                if wait_s < 0 or wait_s != wait_s:
+                    raise ValueError("负数或 NaN")
+            elif not config.get("returnImmediately"):
+                wait_s = float(self.broker.cfg["broker"]["defaultBlockingWait"])
+        except (TypeError, ValueError) as exc:
+            wait_error = f"waitSeconds 必须是非负数字，收到 {data.get('waitSeconds')!r}（{exc}）。写「90」不要写「90秒」。"
 
         # 项目校验排在分发之前：撞了端口的另一个项目发来的 announce / send / acquire 一个都不能落进状态。
         # 客户端不带 project 时放行（兼容手写 curl），带了就必须一致。
         mine = self.broker.cfg["project"]
         theirs = data.get("project")
-        if theirs is not None and theirs != mine:
+        if wait_error:
+            state, payload = FAILED, {"error": wait_error}
+        elif theirs is not None and theirs != mine:
             state, payload = FAILED, {
                 "error": f"项目不匹配：这是「{mine}」的 broker，你的配置是「{theirs}」。",
                 "advice": "两个项目撞了端口。改你项目 parallel.json 的 broker.port（每个项目一个端口），"
@@ -660,7 +741,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(cfg: pa_config.Config, host: str, port: int) -> None:
-    Handler.broker = Broker(cfg)
+    try:
+        Handler.broker = Broker(cfg)
+    except RuntimeError as exc:
+        print(f"broker: {exc}", file=sys.stderr)
+        sys.exit(1)
     try:
         httpd = ThreadingHTTPServer((host, port), Handler)
     except OSError as exc:
@@ -738,6 +823,8 @@ def selftest(cfg: pa_config.Config) -> int:
         的用例就都在排它的队——FIFO 那例就是这么给出「一个赢家都没有」的假失败的。
         用例之间不隔离时，读到的是上一个用例的残留，而不是被测行为。
         """
+        if Handler.broker is not None:
+            Handler.broker.close()
         Handler.broker = Broker(cfg, state_dir=Path(tempfile.mkdtemp(prefix="parallel-broker-case-")),
                                 admin_token="")
 
@@ -923,7 +1010,8 @@ def selftest(cfg: pa_config.Config) -> int:
     b1 = Broker(cfg, state_dir=restart_dir)
     b1.token_acquire("R-OLD", token, 0, 1, "短租约")
     time.sleep(1.2)
-    b2 = Broker(cfg, state_dir=restart_dir)          # 从同一份状态目录重启
+    b1.close()                                       # 旧进程退出 = 释放单实例锁
+    b2 = Broker(cfg, state_dir=restart_dir, admin_token="")   # 从同一份状态目录重启
     _, listed = b2.token_list()
     revived = listed["tokens"][token]["holder"]
     state_ok, payload = b2.token_acquire("R-NEW", token, 0, 60, "重启后申请")
@@ -967,7 +1055,9 @@ def selftest(cfg: pa_config.Config) -> int:
     # 重启后认领状态也在：落了盘的 claimedAt 过期照样重投，不会因为重启变成「已送达」
     call({"type": f"{NS}.mail.send", "from": arbiter, "to": "L-R", "subject": "重启前", "body": "x"})
     call({"type": f"{NS}.mail.poll", "lane": "L-R", "waitSeconds": 0})              # 认领，不 ack
-    b_re = Broker(fast_cfg, state_dir=Handler.broker.state_dir)
+    prev_dir = Handler.broker.state_dir
+    Handler.broker.close()
+    b_re = Broker(fast_cfg, state_dir=prev_dir, admin_token="")
     time.sleep(1.1)
     _, again = b_re.mail_poll("L-R", 0)
     ok_restart_mail = again["count"] == 1 and again["messages"][0]["attempts"] == 2
@@ -1025,6 +1115,60 @@ def selftest(cfg: pa_config.Config) -> int:
     print(f"[18] 启用管理令牌后：不带 / 带错 / 非仲裁带对 都被拒，仲裁带对才能拆 … {'OK' if ok_admin else 'FAIL'}")
     if not ok_admin:
         failures.append("admin-token")
+
+    # [19] 同一状态目录第二个实例必须被拒：两份内存视图会把同一张令牌发给两个车道
+    shared_dir = Path(tempfile.mkdtemp(prefix="parallel-broker-shared-"))
+    first = Broker(cfg, state_dir=shared_dir, admin_token="")
+    try:
+        Broker(cfg, state_dir=shared_dir, admin_token="")
+        ok_single = False
+        detail = "第二个实例竟然起来了"
+    except RuntimeError as exc:
+        ok_single = "另一个 broker" in str(exc)
+        detail = str(exc)[:40]
+    first.close()
+    print(f"[19] 同一状态目录拒绝第二个 broker 实例（{detail}…）… {'OK' if ok_single else 'FAIL'}")
+    if not ok_single:
+        failures.append("single-instance")
+
+    isolate()   # [20] 非法 waitSeconds 是 FAILED，不是拆连接
+    # 文档注释里的「90 秒」被 agent 抄进 argv 成 "90秒"，曾经这里 float() 在 try 外面，连接被拆，
+    # 客户端看到退出码 3「broker 不可用」并按文档降级走文件——broker 其实好着。
+    r = call({"type": f"{NS}.mail.poll", "lane": "L-W", "waitSeconds": "90秒"})
+    ok_wait = r["state"] == FAILED and "waitSeconds" in r["data"].get("error", "")
+    r2 = call({"type": f"{NS}.mail.poll", "lane": "L-W", "waitSeconds": 0})
+    print(f"[20] waitSeconds=\"90秒\" 返回 FAILED 而非拆连接，broker 继续服务 … {'OK' if ok_wait and r2['state'] == DONE else 'FAIL'}")
+    if not (ok_wait and r2["state"] == DONE):
+        failures.append("bad-waitseconds")
+
+    # [21] 信箱有上限：收件车道永远不 poll 时丢最旧的并留流水
+    small_cfg = pa_config.Config(json.loads(json.dumps(cfg.data)), cfg.root, cfg.path)
+    small_cfg.data["broker"]["mailMaxPerLane"] = 3
+    Handler.broker = Broker(small_cfg, state_dir=Path(tempfile.mkdtemp(prefix="parallel-broker-case-")), admin_token="")
+    last = {}
+    for i in range(5):
+        last = call({"type": f"{NS}.mail.send", "from": arbiter, "to": "L-GONE", "subject": f"s{i}", "body": "b"})
+    _, box = Handler.broker.mail_peek("L-GONE")
+    subjects = [m["subject"] for m in box["messages"]]
+    ok_cap = subjects == ["s2", "s3", "s4"] and last["data"].get("dropped") == 1 and "warning" in last["data"]
+    print(f"[21] 信箱超过 mailMaxPerLane 时丢最旧并警告发信方（剩 {subjects}）… {'OK' if ok_cap else 'FAIL'}")
+    if not ok_cap:
+        failures.append("mail-cap")
+
+    # [22] 墙钟跳变不影响活着的租约：把 time.time 往前拨 1 小时，60 秒租约不该过期
+    isolate()
+    call({"type": f"{NS}.token.acquire", "lane": "L-CLK", "token": token, "waitSeconds": 0, "leaseSeconds": 60})
+    real_time = time.time
+    try:
+        time.time = lambda: real_time() + 3600   # type: ignore[assignment]
+        _, listed = Handler.broker.token_list()
+        holder_after_jump = listed["tokens"][token]["holder"]
+    finally:
+        time.time = real_time   # type: ignore[assignment]
+    ok_clock = holder_after_jump == "L-CLK"
+    print(f"[22] 墙钟前拨 1 小时后活着的租约仍在（holder={holder_after_jump}）… {'OK' if ok_clock else 'FAIL'}")
+    if not ok_clock:
+        failures.append("clock-jump")
 
     httpd.shutdown()
     print()
