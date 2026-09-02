@@ -3,9 +3,10 @@
 # 用法：a2a help
 #
 # 环境变量：
-#   PARALLEL_LANE     本车道号（必填，announce/poll/send/acquire 都要）
-#   PARALLEL_BROKER   broker 地址，默认取 parallel.json 的 broker.host:port
-#   PARALLEL_CONFIG   parallel.json 路径，默认自动查找
+#   PARALLEL_LANE         本车道号（必填，announce/poll/send/acquire 都要）
+#   PARALLEL_BROKER       broker 地址，默认取 parallel.json 的 broker.host:port
+#   PARALLEL_CONFIG       parallel.json 路径，默认自动查找
+#   PARALLEL_ADMIN_TOKEN  broker 启用了管理令牌时 `a2a break` 要带的值（只有起 broker 的窗口有）
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -50,6 +51,11 @@ need_lane() {
   [[ -n "$LANE" ]] || die "未设置车道号。先执行 export PARALLEL_LANE=<车道号>"
 }
 
+# 是否是配置里的令牌名（TOKENS 是「、」分隔的一行；用整串匹配，IFS 不能拆多字节分隔符）
+is_token() {
+  [[ -n "$1" && "、$TOKENS、" == *"、$1、"* ]]
+}
+
 # 发一条 SendMessage，把 Task 里的 state 与 payload 打平输出
 rpc() {
   local data="$1" immediate="${2:-true}"
@@ -66,17 +72,21 @@ print(json.dumps({
     },
 }, ensure_ascii=False))')
 
+  # 报文走 stdin（`-d @-`），不放进 argv：adminToken 不该出现在 `ps` 里，正文也可能很长。
   local raw
-  raw=$(curl -sS --max-time 310 -H 'Content-Type: application/json' -d "$body" "$BROKER/a2a/v1" 2>/dev/null) \
+  raw=$(printf '%s' "$body" | curl -sS --max-time 310 -H 'Content-Type: application/json' -d @- "$BROKER/a2a/v1" 2>/dev/null) \
     || degrade
   [[ -n "$raw" ]] || degrade
 
-  PA_RAW="$raw" python3 -c '
-import json, os, sys
+  # 响应也走 stdin 给 python，不走环境变量：单个 env 值上限 128KB（MAX_ARG_STRLEN），
+  # 一条正文稍长的信就会让 poll 永远失败——而且因为没 ack，它会每 ackSeconds 重投一次。
+  printf '%s' "$raw" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
 try:
-    resp = json.loads(os.environ["PA_RAW"])
+    resp = json.loads(raw)
 except ValueError:
-    sys.exit("broker 返回非 JSON：" + os.environ["PA_RAW"][:200])
+    sys.exit("broker 返回非 JSON：" + raw[:200])
 if "error" in resp:
     sys.exit("JSON-RPC 错误：" + json.dumps(resp["error"], ensure_ascii=False))
 task = resp["result"]["task"]
@@ -97,7 +107,12 @@ if os.environ.get("PA_PROJECT"):
     d["project"] = os.environ["PA_PROJECT"]
 for kv in sys.argv[2:]:
     k, _, v = kv.partition("=")
-    d[k] = int(v) if v.lstrip("-").isdigit() and k.endswith("Seconds") else v
+    if k.endswith("Seconds") and v.lstrip("-").isdigit():
+        d[k] = int(v)
+    elif k in ("heldTokens", "claimIds"):
+        d[k] = [x.strip() for x in v.split(",") if x.strip()]
+    else:
+        d[k] = v
 print(json.dumps(d, ensure_ascii=False))' "$@"; }
 
 cmd="${1:-help}"; shift || true
@@ -114,10 +129,10 @@ case "$cmd" in
     token="${1:?用法: a2a release <令牌>}"
     rpc "$(mkdata lane.token.release "lane=$LANE" "token=$token")"
     ;;
-  break)     # 仅仲裁车道
+  break)     # 仅仲裁车道；broker 启用了管理令牌时还要 PARALLEL_ADMIN_TOKEN
     need_lane
     token="${1:?用法: a2a break <令牌>}"
-    rpc "$(mkdata lane.token.break "lane=$LANE" "token=$token")"
+    rpc "$(mkdata lane.token.break "lane=$LANE" "token=$token" "adminToken=${PARALLEL_ADMIN_TOKEN:-}")"
     ;;
   tokens)
     rpc "$(mkdata lane.token.list)"
@@ -128,18 +143,53 @@ case "$cmd" in
     subject="${2:?缺少主题}"; body="${3:-}"
     rpc "$(mkdata lane.mail.send "lane=$LANE" "from=$LANE" "to=$to" "subject=$subject" "body=$body")"
     ;;
-  poll)      # poll [等待秒数]
+  poll)      # poll [等待秒数] [--no-ack]
     need_lane
-    rpc "$(mkdata lane.mail.poll "lane=$LANE" "waitSeconds=${1:-0}")"
+    # 认领 → 打印 → ack。ack 放在打印之后，挡的是「响应到了但进程在打印前被杀」这一种；
+    # 挡不住 `a2a poll | head`——小报文一次 write 就进了管道缓冲，printf 成功返回，head 关掉
+    # 读端后剩余内容被内核丢弃，写端无从得知。所以规则仍然是「先完整落盘再过滤」；要自己
+    # 掌握 ack 时机（处理完再确认）就用 --no-ack，之后 `a2a ack <claimId,…>`。
+    wait_s=0; auto_ack=1
+    for arg in "$@"; do
+      case "$arg" in --no-ack) auto_ack=0 ;; *) wait_s="$arg" ;; esac
+    done
+    out="$(rpc "$(mkdata lane.mail.poll "lane=$LANE" "waitSeconds=$wait_s")")"; code=$?
+    [[ $code -eq 0 ]] || { [[ -n "$out" ]] && printf '%s\n' "$out"; exit $code; }
+    printf '%s\n' "$out"
+    [[ $auto_ack -eq 1 ]] || exit 0
+    claims="$(printf '%s' "$out" | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+raw = raw.split("\n", 1)[1] if "\n" in raw else "{}"
+try:
+    print(",".join(m["claimId"] for m in json.loads(raw).get("messages", []) if m.get("claimId")))
+except Exception as exc:
+    print("a2a: 解析 poll 响应失败，不 ack：" + repr(exc), file=sys.stderr)')"
+    if [[ -n "$claims" ]]; then
+      # 子 shell 里跑：ack 阶段 broker 掉线不该让整条命令以 3 结束——信已经拿到了，
+      # 只是没确认，broker 回来后会重投一次。
+      ( rpc "$(mkdata lane.mail.ack "lane=$LANE" "claimIds=$claims")" ) >/dev/null 2>&1 \
+        || echo "a2a: ack 失败，这批消息会在 ackSeconds 后重投（收到重复不是错）" >&2
+    fi
+    ;;
+  ack)       # ack <claimId>[,<claimId>…]   手动确认（poll 已自动做；配合 poll --no-ack 用）
+    need_lane
+    claims="${1:?用法: a2a ack <claimId>[,…]（claimId 在 poll 返回的每条消息里）}"
+    rpc "$(mkdata lane.mail.ack "lane=$LANE" "claimIds=$claims")"
     ;;
   peek)      # 只看不取
     need_lane
     rpc "$(mkdata lane.mail.peek "lane=$LANE")"
     ;;
-  announce)  # announce <状态> [备注]
+  announce)  # announce <状态> [备注] [令牌…]   点名的令牌顺带续租
     need_lane
-    state="${1:?用法: a2a announce <状态> [备注]}"
-    rpc "$(mkdata lane.lane.announce "lane=$LANE" "state=$state" "note=${2:-}")"
+    state="${1:?用法: a2a announce <状态> [备注] [令牌…]}"; shift
+    # 第二个参数若正好是配置里的令牌名，就当令牌而不是备注：`a2a announce 进行中 结构令牌`
+    # 是真实用法，把令牌吃进 note 会静默不续租。令牌名有限且独特，误判概率可忽略。
+    note=""
+    if [[ $# -gt 0 ]] && ! is_token "$1"; then note="$1"; shift; fi
+    held="$(IFS=,; echo "$*")"
+    rpc "$(mkdata lane.lane.announce "lane=$LANE" "state=$state" "note=$note" "heldTokens=$held")"
     ;;
   lanes)
     rpc "$(mkdata lane.lane.list)"
@@ -164,15 +214,20 @@ ParallelA2A 车道 broker 客户端（broker: $BROKER）
 
 先设车道号：  export PARALLEL_LANE=<车道号>
 
-  a2a announce 进行中 "一句话说在做什么"     登记状态并刷新存活（每回合开始跑一次）
-  a2a poll [等待秒数]                         收信箱（消费式）；给等待秒数则长轮询
+  a2a announce <状态> ["备注"] [令牌…]         登记状态并刷新存活（每回合开始跑一次）。
+                                              状态用一个词（进行中 / 阻塞 / 待交付 / 已交付 / 待命），句子写进备注；
+                                              点名还握着的令牌即顺带续租，状态恰为 待交付/已交付/待命 时不续。
+                                              第二个参数正好是令牌名时按令牌处理（备注可省）
+  a2a poll [等待秒数] [--no-ack]              收信箱；给等待秒数则长轮询。打印完自动 ack，未 ack 会重投；
+                                              --no-ack 则处理完自己 a2a ack。接管道过滤前先完整落盘
   a2a peek                                    只看信箱不取
   a2a send <车道> <主题> <正文>               投递短消息，投完即走。正文用单引号包裹
   a2a acquire <令牌> [等待秒数] [理由]        申请令牌；不给等待秒数则立即返回；重复申请=续租
   a2a release <令牌>                          释放令牌
-  a2a tokens                                  查看各令牌的持有者与队列
+  a2a tokens                                  查看各令牌的持有者、持有者多久没心跳、队列
   a2a lanes                                   查看各车道状态与是否醒着
-  a2a break <令牌>                            强拆卡死的令牌（仅 $ARBITER）
+  a2a break <令牌>                            强拆卡死的令牌（仅 $ARBITER；broker 启用管理令牌时需 PARALLEL_ADMIN_TOKEN）
+  a2a ack <claimId>[,…]                       手动确认消息（配合 poll --no-ack；claimId 在 poll 返回的每条里）
   a2a card                                    打印 A2A agent card
   a2a up                                      探活，只看 broker 在不在
 
