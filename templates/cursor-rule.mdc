@@ -1,0 +1,15 @@
+---
+description: 用户说「你的职责是 <车道号>」时的并行车道自举入口（ParallelA2A）
+alwaysApply: true
+---
+
+用户若说「你的职责是 `<车道号>`」，这是并行开发的车道分派：
+
+1. 立即读完 `{{LANE_DIR}}/协作规则.md` 全文，按其 §0 自举执行，**不要反问用户**。
+2. 任务书在 `{{LANE_DIR}}/职责/<车道号>.md`；台账写在 `{{LANE_DIR}}/车道/<车道号>.md`。
+3. 核心纪律：只写归属表分给你那一行的路径，范围外一个字节都不许改；跨车道的事走文件、不阻塞等待；提交只用显式路径 `git commit -m "…" -- <路径>`，禁止 `git add -A` / `git add .` / `git commit -a`；绝不 `stash` / `checkout` / `reset` / `restore` / `clean`。
+4. broker 客户端：`export PARALLEL_LANE=<车道号>` 后用 `{{A2A_DIR}}/a2a`。连不上（退出码 3）就走文件，不要自己启动 broker。
+
+用户若把 `{{LANE_DIR}}/待命循环.md` `@` 给你，按那份文件执行：第一个动作就是工具调用，不要回话。
+
+其余通用约定见仓库根 `AGENTS.md`。

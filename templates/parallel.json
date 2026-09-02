@@ -1,0 +1,25 @@
+{
+  "project": "{{PROJECT}}",
+  "laneDir": "{{LANE_DIR}}",
+  "rulesFile": "协作规则.md",
+  "arbiterLane": "{{ARBITER}}",
+  "laneIdPattern": "^({{ARBITER}}|[A-Z]+-[A-Z0-9]+)$",
+  "tokens": {{TOKENS_JSON}},
+  "verifyCommand": {{VERIFY_JSON}},
+  "broker": {
+    "host": "127.0.0.1",
+    "port": {{PORT}},
+    "leaseSeconds": 7200,
+    "maxWaitSeconds": 300,
+    "defaultBlockingWait": 30,
+    "awakeSeconds": 120,
+    "stateDir": ""
+  },
+  "ownership": {
+    "codePrefix": "",
+    "topLevel": [],
+    "hardRules": [],
+    "wideThreshold": 3,
+    "arbiterPerFileBlocks": false
+  }
+}

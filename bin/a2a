@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# ParallelA2A 车道 broker 的瘦客户端：把子命令包成 A2A SendMessage 请求。
+# 用法：a2a help
+#
+# 环境变量：
+#   PARALLEL_LANE     本车道号（必填，announce/poll/send/acquire 都要）
+#   PARALLEL_BROKER   broker 地址，默认取 parallel.json 的 broker.host:port
+#   PARALLEL_CONFIG   parallel.json 路径，默认自动查找
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+LANE="${PARALLEL_LANE:-}"
+
+die() { echo "a2a: $*" >&2; exit 2; }
+
+# 一次读出配置里客户端要用的几个值：broker 地址、车道目录、仲裁车道。
+read_cfg() {
+  python3 - "$HERE" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import pa_config
+cfg = pa_config.load()
+print(cfg.broker_url)
+print(cfg.data["laneDir"])
+print(cfg.arbiter)
+print("、".join(cfg.tokens))
+print(cfg.data["project"])
+PY
+}
+{ read -r BROKER; read -r LANE_DIR; read -r ARBITER; read -r TOKENS; read -r PROJECT; } < <(read_cfg 2>/dev/null || printf '%s\n' "http://127.0.0.1:8765" "dev/parallel" "G" "" "")
+BROKER="${PARALLEL_BROKER:-$BROKER}"
+
+# broker 是加速层不是必需层：连不上就降级走文件，绝不阻塞车道，也绝不自己去起 broker。
+degrade() {
+  cat >&2 <<EOF
+a2a: 连不上 broker（$BROKER）——按协作规则 §5.1 退回文档协作。
+
+  令牌   → 发消息给 $ARBITER，等 $ARBITER 在该文件里书面批准才动手（降级期不得自认取得令牌）
+  发消息 → 新建 $LANE_DIR/消息/<日期>-${LANE:-<车道>}-致-<目标>-<主题>.md，投完即走
+  收消息 → 扫 $LANE_DIR/消息/ 里目标是自己的文件
+  状态   → 写台账表头的「状态」字段
+  会合   → 降级期一律异步，不做阻塞等待
+
+不要重试，不要自己启动 broker（那是 $ARBITER 的事）。在台账记一行「broker 不可用，已降级」后继续干活。
+EOF
+  exit 3
+}
+
+need_lane() {
+  [[ -n "$LANE" ]] || die "未设置车道号。先执行 export PARALLEL_LANE=<车道号>"
+}
+
+# 发一条 SendMessage，把 Task 里的 state 与 payload 打平输出
+rpc() {
+  local data="$1" immediate="${2:-true}"
+  local body
+  body=$(PA_DATA="$data" PA_IMM="$immediate" python3 -c '
+import json, os, uuid
+print(json.dumps({
+    "jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "SendMessage",
+    "params": {
+        "message": {"messageId": str(uuid.uuid4()), "role": "ROLE_USER",
+                    "parts": [{"data": json.loads(os.environ["PA_DATA"]),
+                               "mediaType": "application/json"}]},
+        "configuration": {"returnImmediately": os.environ["PA_IMM"] == "true"},
+    },
+}, ensure_ascii=False))')
+
+  local raw
+  raw=$(curl -sS --max-time 310 -H 'Content-Type: application/json' -d "$body" "$BROKER/a2a/v1" 2>/dev/null) \
+    || degrade
+  [[ -n "$raw" ]] || degrade
+
+  PA_RAW="$raw" python3 -c '
+import json, os, sys
+try:
+    resp = json.loads(os.environ["PA_RAW"])
+except ValueError:
+    sys.exit("broker 返回非 JSON：" + os.environ["PA_RAW"][:200])
+if "error" in resp:
+    sys.exit("JSON-RPC 错误：" + json.dumps(resp["error"], ensure_ascii=False))
+task = resp["result"]["task"]
+state = task["status"]["state"].replace("TASK_STATE_", "")
+data = task["artifacts"][0]["parts"][0]["data"]
+print(state)
+print(json.dumps(data, ensure_ascii=False, indent=2))
+sys.exit(0 if state == "COMPLETED" else 1)'
+}
+
+# 用 python 组装 data 部分，避免手拼 JSON 时被引号和中文坑到。
+# 每个请求都带 project：同一台机器上两个项目撞了端口时，broker 据此拒绝而不是把别人的
+# announce / send / acquire 写进自己的状态。
+mkdata() { PA_PROJECT="$PROJECT" python3 -c '
+import json, os, sys
+d = {"type": sys.argv[1]}
+if os.environ.get("PA_PROJECT"):
+    d["project"] = os.environ["PA_PROJECT"]
+for kv in sys.argv[2:]:
+    k, _, v = kv.partition("=")
+    d[k] = int(v) if v.lstrip("-").isdigit() and k.endswith("Seconds") else v
+print(json.dumps(d, ensure_ascii=False))' "$@"; }
+
+cmd="${1:-help}"; shift || true
+
+case "$cmd" in
+  acquire)   # acquire <令牌> [等待秒数] [理由]
+    need_lane
+    token="${1:?用法: a2a acquire <令牌> [等待秒数] [理由]}"
+    wait_s="${2:-0}"; reason="${3:-}"
+    rpc "$(mkdata lane.token.acquire "lane=$LANE" "token=$token" "waitSeconds=$wait_s" "reason=$reason")"
+    ;;
+  release)
+    need_lane
+    token="${1:?用法: a2a release <令牌>}"
+    rpc "$(mkdata lane.token.release "lane=$LANE" "token=$token")"
+    ;;
+  break)     # 仅仲裁车道
+    need_lane
+    token="${1:?用法: a2a break <令牌>}"
+    rpc "$(mkdata lane.token.break "lane=$LANE" "token=$token")"
+    ;;
+  tokens)
+    rpc "$(mkdata lane.token.list)"
+    ;;
+  send)      # send <收件车道> <主题> <正文>
+    need_lane
+    to="${1:?用法: a2a send <收件车道> <主题> <正文>}"
+    subject="${2:?缺少主题}"; body="${3:-}"
+    rpc "$(mkdata lane.mail.send "lane=$LANE" "from=$LANE" "to=$to" "subject=$subject" "body=$body")"
+    ;;
+  poll)      # poll [等待秒数]
+    need_lane
+    rpc "$(mkdata lane.mail.poll "lane=$LANE" "waitSeconds=${1:-0}")"
+    ;;
+  peek)      # 只看不取
+    need_lane
+    rpc "$(mkdata lane.mail.peek "lane=$LANE")"
+    ;;
+  announce)  # announce <状态> [备注]
+    need_lane
+    state="${1:?用法: a2a announce <状态> [备注]}"
+    rpc "$(mkdata lane.lane.announce "lane=$LANE" "state=$state" "note=${2:-}")"
+    ;;
+  lanes)
+    rpc "$(mkdata lane.lane.list)"
+    ;;
+  card)
+    curl -sS -m 5 "$BROKER/.well-known/agent-card.json" 2>/dev/null | python3 -m json.tool || degrade
+    ;;
+  up)        # 探活：给需要先判断再决定走哪条路的脚本用
+    status=$(curl -sS -m 3 "$BROKER/status" 2>/dev/null) && [[ -n "$status" ]]
+    if [[ $? -eq 0 ]]; then
+      # 同一台机器可能跑着别的项目的 broker；把它自报的项目名打出来，端口撞了一眼能看出。
+      project=$(PA_S="$status" python3 -c 'import json,os; print(json.loads(os.environ["PA_S"]).get("project","?"))' 2>/dev/null)
+      echo "broker 在线 $BROKER（项目：${project:-?}）"
+    else
+      echo "broker 离线——按协作规则 §5.1 走文档协作" >&2
+      exit 3
+    fi
+    ;;
+  help|--help|-h)
+    cat <<EOF
+ParallelA2A 车道 broker 客户端（broker: $BROKER）
+
+先设车道号：  export PARALLEL_LANE=<车道号>
+
+  a2a announce 进行中 "一句话说在做什么"     登记状态并刷新存活（每回合开始跑一次）
+  a2a poll [等待秒数]                         收信箱（消费式）；给等待秒数则长轮询
+  a2a peek                                    只看信箱不取
+  a2a send <车道> <主题> <正文>               投递短消息，投完即走。正文用单引号包裹
+  a2a acquire <令牌> [等待秒数] [理由]        申请令牌；不给等待秒数则立即返回；重复申请=续租
+  a2a release <令牌>                          释放令牌
+  a2a tokens                                  查看各令牌的持有者与队列
+  a2a lanes                                   查看各车道状态与是否醒着
+  a2a break <令牌>                            强拆卡死的令牌（仅 $ARBITER）
+  a2a card                                    打印 A2A agent card
+  a2a up                                      探活，只看 broker 在不在
+
+令牌：${TOKENS:-（配置未找到）}
+退出码：0 = COMPLETED，1 = REJECTED/FAILED，2 = 用法错误，3 = broker 不可用
+
+退出码 3 表示要按协作规则 §5.1 退回文档协作：令牌改由 $ARBITER 书面发放，
+消息改走 $LANE_DIR/消息/ 文件，降级期不做任何阻塞会合。不要重试，不要自己起 broker。
+EOF
+    ;;
+  *)
+    die "未知子命令 $cmd（试 a2a help）"
+    ;;
+esac
