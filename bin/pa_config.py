@@ -9,6 +9,10 @@
   2. <仓库根>/dev/parallel/parallel.json
   3. <仓库根>/.parallel/parallel.json
   4. <仓库根>/parallel.json
+  5. <仓库根>/*/parallel.json 与 <仓库根>/*/*/parallel.json 里**自证**的那一份，即它的
+     `laneDir` 恰好指向它自己所在的目录。这一步是给 `init.py --lane-dir <自定义>` 兜底的：
+     不做的话装到 `coord/` 就等于没装——工具找不到配置，回落到 dev/parallel 的默认值，
+     归属表解析为空，于是每个车道的每次提交都被判越界。自证条件让误认几乎不可能。
 仓库根用 `git rev-parse --show-toplevel` 取；不在 git 仓库里就用当前目录。
 """
 
@@ -17,13 +21,16 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ENV_CONFIG = "PARALLEL_CONFIG"
 ENV_LANE = "PARALLEL_LANE"
 ENV_BROKER = "PARALLEL_BROKER"
 ENV_GUARD = "PARALLEL_GUARD"
+# broker 的管理令牌：起 broker 的窗口和跑 `a2a break` 的窗口都要有同一个值。不入库、不写文件。
+ENV_ADMIN = "PARALLEL_ADMIN_TOKEN"
 
 DEFAULTS: dict = {
     "project": "Project",
@@ -41,6 +48,11 @@ DEFAULTS: dict = {
         "maxWaitSeconds": 300,
         "defaultBlockingWait": 30,
         "awakeSeconds": 120,
+        # poll 取走的消息要在这么多秒内 ack，否则视为客户端没收到、下次 poll 重投。
+        "ackSeconds": 60,
+        # announce 上报的 state 含这些字串之一时不再续租：交付后忘了 release 的令牌
+        # 不该被待命循环的心跳永久续下去，让它按租约自然到期。
+        "noRenewStates": ["待交付", "已交付", "待命"],
         # 相对仓库根；空串表示 <laneDir>/broker-state
         "stateDir": "",
     },
@@ -72,6 +84,31 @@ def repo_root(start: Path | None = None) -> Path:
         return cwd.resolve()
 
 
+def _declares_own_dir(cand: Path, root: Path) -> bool:
+    """这份 parallel.json 的 laneDir 是否指向它自己所在的目录。
+
+    用它来认领自定义车道目录：`coord/parallel.json` 里写着 `"laneDir": "coord"` 就是
+    自证的。顺手排除了仓库里恰好也叫 parallel.json 的无关文件（依赖目录、别的工具的
+    配置）——它们不会声明一个正好等于自身位置的 laneDir。
+    """
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    try:
+        actual = cand.parent.relative_to(root).as_posix()
+    except ValueError:
+        return False
+    return _data_declares_dir(data, actual)
+
+
+def _data_declares_dir(data: dict, actual: str) -> bool:
+    declared = str(data.get("laneDir") or "").strip("/")
+    return bool(declared) and declared == actual
+
+
 def find_config(root: Path) -> Path | None:
     env = os.environ.get(ENV_CONFIG)
     if env:
@@ -81,7 +118,252 @@ def find_config(root: Path) -> Path | None:
                  root / "parallel.json"):
         if cand.is_file():
             return cand
+    # 自定义 laneDir：有限深度（两层）里找自证的那一份。深度足够覆盖 `coord/` 与
+    # `dev/parallel/` 这类布局；更深的目录请用 PARALLEL_CONFIG 显式指定。
+    for pattern in ("*/parallel.json", "*/*/parallel.json"):
+        for cand in sorted(root.glob(pattern)):
+            if _declares_own_dir(cand, root):
+                return cand
     return None
+
+
+def _git_blob(root: Path, revision: str, rel: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "show", f"{revision}:{rel}"],
+        cwd=root, capture_output=True, text=True,
+    )
+    return proc.stdout if proc.returncode == 0 else None
+
+
+GRANTS_FILE = "grants.json"
+GRANTS_VERSION = 1
+GRANT_TRAILER = "Parallel-Grant"
+LANE_TRAILER = "Lane"
+
+
+class GrantsError(ValueError):
+    """grants.json 结构不合法。调用方要把它当成「策略无效」而不是「工具崩了」。"""
+
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def protected_paths(lane_dir: str, rules_file: str) -> tuple[str, ...]:
+    """永远不能被临时归属授权的路径。
+
+    授权是仲裁车道发的，这几个文件恰恰是「谁能发授权、谁拥有什么」的定义本身：
+    把 grants.json 或归属表授出去，等于把签发权本身授出去，之后任何约束都失去意义。
+    """
+    ld = lane_dir.rstrip("/")
+    return (f"{ld}/{GRANTS_FILE}", f"{ld}/parallel.json", f"{ld}/{rules_file}")
+
+
+def parse_grants(text: str, where: str, lane_pattern: str = "",
+                 lane_dir: str = "", rules_file: str = "") -> list[dict]:
+    """解析 grants.json，逐条校验。
+
+    宁可在这里报错也不要静默跳过一条坏记录：跳过意味着一张本该生效的授权无声失效，
+    申请方会得到「你没有权限」而不是「授权写坏了」，那是最难查的一类现象。
+    """
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise GrantsError(f"{where}: 不是合法 JSON（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise GrantsError(f"{where}: 顶层必须是 JSON 对象")
+    version = data.get("version")
+    if version != GRANTS_VERSION:
+        raise GrantsError(f"{where}: version 必须是 {GRANTS_VERSION}，实际是 {version!r}")
+    items = data.get("grants")
+    if not isinstance(items, list):
+        raise GrantsError(f"{where}: grants 必须是数组")
+    banned = protected_paths(lane_dir, rules_file) if lane_dir else ()
+    out: list[dict] = []
+    seen_ids: set[str] = set()
+    for i, item in enumerate(items):
+        at = f"{where}: grants[{i}]"
+        if not isinstance(item, dict):
+            raise GrantsError(f"{at} 必须是对象")
+        for key in ("id", "lane", "path", "reason"):
+            value = item.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise GrantsError(f"{at} 缺少非空字符串字段 {key}")
+        if not UUID_RE.match(item["id"]):
+            raise GrantsError(f"{at} 的 id 必须是 UUID：{item['id']!r}")
+        if lane_pattern and not re.match(lane_pattern, item["lane"]):
+            raise GrantsError(f"{at} 的 lane「{item['lane']}」不匹配车道号形状 {lane_pattern}")
+        path = item["path"]
+        if path.startswith("/") or ".." in PurePosixPath(path).parts:
+            raise GrantsError(f"{at} 的 path 必须是仓库内相对路径，且不含 ..")
+        if any(ch in path for ch in "*?["):
+            raise GrantsError(f"{at} 的 path 必须是精确路径，不能带通配——"
+                              f"临时归属是给一个具体文件开的口子")
+        if path == ".git" or path.startswith(".git/"):
+            raise GrantsError(f"{at} 不能授权 .git/ 下的路径")
+        if path in banned:
+            raise GrantsError(f"{at} 不能授权 {path}：它定义了「谁能发授权、谁拥有什么」，"
+                              f"授出去等于把签发权本身授出去")
+        if item["id"] in seen_ids:
+            raise GrantsError(f"{at} 的 id 与前面的条目重复：{item['id']}")
+        seen_ids.add(item["id"])
+        out.append(item)
+    return out
+
+
+def load_grants(root: Path, lane_dir: str, revision: str | None = "HEAD",
+                lane_pattern: str = "", rules_file: str = "",
+                text: str | None = None) -> list[dict]:
+    """读取临时归属授权。revision 为 None 表示读工作区（只给 lint / map 用）。
+
+    门禁档必须从 HEAD 读，理由和归属表完全一样：工作区与索引全体共用、谁都能写。
+    索引也不行——`git commit -- <路径>` 时钩子看到的是一份从 HEAD 派生的临时索引，
+    「stage 即生效」既不安全，实际上也根本不成立。
+
+    给了 text 就直接校验它（用于校验暂存版本，即正在被写进 HEAD 的那一份）。
+    """
+    rel = f"{lane_dir.rstrip('/')}/{GRANTS_FILE}"
+    kw = {"lane_pattern": lane_pattern, "lane_dir": lane_dir, "rules_file": rules_file}
+    if text is not None:
+        return parse_grants(text, rel, **kw)
+    if revision is None:
+        path = root / rel
+        if not path.is_file():
+            return []
+        return parse_grants(path.read_text(encoding="utf-8"), rel, **kw)
+    blob = _git_blob(root, revision, rel)
+    if blob is None:
+        return []
+    return parse_grants(blob, f"{revision}:{rel}", **kw)
+
+
+def grant_consumed(root: Path, grant: dict) -> bool:
+    """这张授权用掉了没有。
+
+    判据：since..HEAD 里存在一个**碰过被授权路径**、且提交信息里有一行正好是
+    `Lane: <被授权车道>`（或 `Parallel-Grant: <id>`）的提交。两个条件都要：
+
+    - 只看 trailer 不看路径，别的车道在自己无关的提交里写一行 `Parallel-Grant: <id>` 就能
+      把授权「用掉」——拒绝服务。它碰不到那个路径，所以按路径过滤后不算。
+    - 只看 `Parallel-Grant:` 不看 `Lane:`，被授权车道用完后 `git commit --amend -m 新信息`
+      就把 trailer 抹掉了、授权复活可再用。amend 时 commit-msg 钩子仍会补 `Lane:`
+      （它只看环境变量），而那次提交的 diff 里路径还在，所以仍判已消费。
+
+    不用内容锚（blob）：别人对该文件的改动会把授权误关。
+    since 缺失或不可达（rebase 过）时退回全量历史。
+    """
+    lane_line = f"{LANE_TRAILER}: {grant['lane']}"
+    grant_line = f"{GRANT_TRAILER}: {grant['id']}"
+    base = ["git", "log", "--format=%B%x1e", "--no-renames"]
+    tail = ["--", grant["path"]]
+    proc = subprocess.run(base + [f"{grant['since']}..HEAD"] + tail if grant.get("since") else base + tail,
+                          cwd=root, capture_output=True, text=True)
+    if proc.returncode != 0:
+        proc = subprocess.run(base + tail, cwd=root, capture_output=True, text=True)
+    for message in proc.stdout.split("\x1e"):
+        rows = {row.strip() for row in message.splitlines()}
+        if lane_line in rows or grant_line in rows:
+            return True
+    return False
+
+
+def commit_msg_hook_installed(root: Path) -> bool:
+    """commit-msg 钩子在不在。没有它，`Parallel-Grant:` trailer 不会写入，
+    授权就永远不会被消费——发出去一张等于永久授权。"""
+    proc = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=root,
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return False
+    hook = Path(proc.stdout.strip())
+    if not hook.is_absolute():
+        hook = root / hook
+    hook = hook / "hooks" / "commit-msg"
+    try:
+        return hook.is_file() and "ParallelA2A" in hook.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+GIT_CONFIG_PIN = "parallel.config"
+
+
+class AmbiguousConfigError(ValueError):
+    """HEAD 里有多份自证的 parallel.json。和「配置 JSON 写坏」不同：后者是闸判不了（失败开放），
+    这个是策略被人为弄成了歧义（任何车道都能在自己地盘提交一份自证配置），要拦下并指路。"""
+
+
+def pinned_config_rel(root: Path) -> str | None:
+    """`git config parallel.config` 里钉住的配置路径（相对仓库根）。由 install-hook 写入。
+
+    .git/config 不在树里、不随提交走、改它和改 .git/hooks 一样是显式动作——和 GUARD=off
+    同级，所以可以当权限输入的来源。"""
+    proc = subprocess.run(["git", "config", "--get", GIT_CONFIG_PIN], cwd=root,
+                          capture_output=True, text=True)
+    rel = proc.stdout.strip().strip("/")
+    return rel or None
+
+
+def find_config_in_revision(root: Path, revision: str = "HEAD") -> tuple[Path, dict] | None:
+    """在 git revision 中发现配置，供提交钩子读取已发布的权限输入。
+
+    工作区里的 parallel.json 不能决定本次提交的权限：否则车道只需临时把 arbiterLane
+    改成自己，或把 rulesFile 指向自己写的文件，就能在不提交配置的情况下自授权。
+
+    **这里不看 PARALLEL_CONFIG。** 它曾经被接受（「只换读哪个文件，仍从 HEAD 读」），
+    但车道能把它指向任何一个自己有权提交的文件——比如自己的台账，里面写上
+    `"arbiterLane": "<自己>"`，提交，然后每次提交时带上这个变量，闸就把它当仲裁车道，
+    逐文件越界只提示不拦。非常规位置的配置由 install-hook 钉进 .git/config 来解决。
+
+    查找顺序：git config parallel.config → 三个固定位置 → 两层内唯一自证的 parallel.json。
+    """
+    pin = pinned_config_rel(root)
+    if pin:
+        text = _git_blob(root, revision, pin)
+        if text is not None:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError(f"{revision}:{pin}: 顶层必须是 JSON 对象")
+            return root / pin, data
+
+    fixed = ("dev/parallel/parallel.json", ".parallel/parallel.json", "parallel.json")
+    for rel in fixed:
+        text = _git_blob(root, revision, rel)
+        if text is None:
+            continue
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError(f"{revision}:{rel}: 顶层必须是 JSON 对象")
+        return root / rel, data
+
+    tree = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "-z", revision],
+        cwd=root, capture_output=True, text=True,
+    )
+    if tree.returncode != 0:
+        return None
+
+    found: list[tuple[Path, dict]] = []
+    for rel in sorted(p for p in tree.stdout.split("\0") if p):
+        parts = Path(rel).parts
+        if not parts or parts[-1] != "parallel.json" or not (2 <= len(parts) <= 3):
+            continue
+        text = _git_blob(root, revision, rel)
+        if text is None:
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and _data_declares_dir(data, Path(rel).parent.as_posix()):
+            found.append((root / rel, data))
+    if len(found) > 1:
+        # 任何在自己地盘里能建两层内目录的车道都能提交一份「自证」的 parallel.json，
+        # 让这里出现多份。不能挑一份，也不能抛异常让闸失败开放——用 install-hook 把真的那份钉住。
+        rels = [str(path.relative_to(root)) for path, _ in found]
+        raise AmbiguousConfigError(
+            f"{revision} 中有多份自证的 parallel.json，无法选择：{rels}。"
+            f"请仲裁车道跑 guard.sh install-hook 把正确的那份钉进 git config {GIT_CONFIG_PIN}")
+    return found[0] if found else None
 
 
 def _merge(base: dict, override: dict) -> dict:
@@ -134,6 +416,16 @@ class Config:
     @property
     def arbiter(self) -> str:
         return self.data["arbiterLane"]
+
+
+def load_revision(root: Path | None = None, revision: str = "HEAD") -> Config | None:
+    """从已提交 revision 加载配置；不存在配置时返回 None，不静默套默认值。"""
+    root = root or repo_root()
+    found = find_config_in_revision(root, revision)
+    if found is None:
+        return None
+    path, data = found
+    return Config(_merge(DEFAULTS, data), root, path)
 
 
 def load(root: Path | None = None, path: Path | None = None) -> Config:

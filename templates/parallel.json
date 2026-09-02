@@ -1,9 +1,9 @@
 {
-  "project": "{{PROJECT}}",
-  "laneDir": "{{LANE_DIR}}",
+  "project": {{PROJECT_JSON}},
+  "laneDir": {{LANE_DIR_JSON}},
   "rulesFile": "协作规则.md",
-  "arbiterLane": "{{ARBITER}}",
-  "laneIdPattern": "^({{ARBITER}}|[A-Z]+-[A-Z0-9]+)$",
+  "arbiterLane": {{ARBITER_JSON}},
+  "laneIdPattern": {{LANE_ID_PATTERN_JSON}},
   "tokens": {{TOKENS_JSON}},
   "verifyCommand": {{VERIFY_JSON}},
   "broker": {
@@ -13,6 +13,8 @@
     "maxWaitSeconds": 300,
     "defaultBlockingWait": 30,
     "awakeSeconds": 120,
+    "ackSeconds": 60,
+    "noRenewStates": ["待交付", "已交付", "待命"],
     "stateDir": ""
   },
   "ownership": {

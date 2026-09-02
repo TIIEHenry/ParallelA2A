@@ -6,6 +6,20 @@
 # 自检的闸迟早会在某次重构里悄悄失效，而失效的样子恰恰是「一直放行」。
 #
 # 全程在 mktemp 出来的仓库里进行，真实仓库零改动。
+#
+# 写新用例前必读两条：
+#
+# 1. **用例之间靠 fresh() 隔离，不靠自觉收尾。** run_case 自带 fresh（HEAD、索引、工作区
+#    一起回到夹具基线，并清掉未跟踪物）。需要自己先布置工作区或 HEAD 的用例，改用
+#    run_case_dirty，并在布置前手动 fresh 一次。
+#
+# 2. **门禁档读 HEAD，所以「验证已发布状态」的用例必须自己管 HEAD。** 归属表、
+#    parallel.json、grants.json 都只有提交进 HEAD 才对 hook / review 生效——在工作区改完
+#    直接跑 hook，验证的是「未发布不生效」而不是你想验的那条规则。这两件事是耦合的：
+#    先 fresh、再改、再 commit、再 run_case_dirty。grants 的用例全部属于这一类。
+#
+# 夹具的**真实度**同样是要求：合成索引造不出重命名，配置永远良构就试不出闸崩溃时的行为。
+# 已经有四个缺陷是靠真 git mv、真坏配置、真并发客户端才暴露出来的。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -16,19 +30,78 @@ cleanup() { [ -n "$TMP" ] && rm -rf "$TMP"; }
 trap cleanup EXIT
 
 main() {
-    local tmp failures=0
+    local tmp scratch failures=0
+    # 自检不依赖运行者的 shell：开发者自己窗口里 export 的车道号会让夹具的 commit-msg 钩子
+    # 往布置用的提交里写 Lane: trailer，GUARD=off 会让每个用例都放行。用例需要的值自己显式给。
+    unset PARALLEL_LANE PARALLEL_GUARD PARALLEL_CONFIG PARALLEL_BROKER
     TMP="$(mktemp -d -t parallel-guard-selftest-XXXXXX)"
-    tmp="$TMP"
+    # 仓库与临时物分开放：备份文件、改坏的闸副本、接入器的目标仓库都不能落在被测仓库里，
+    # 否则它们会以未跟踪文件的身份进入 lint / map 的枚举范围。
+    tmp="$TMP/repo"
+    scratch="$TMP/scratch"
+    mkdir -p "$tmp" "$scratch"
     build_fixture "$tmp"
     cd "$tmp"
 
-    local blob
+    local blob base
     blob="$(git hash-object -w --stdin </dev/null)"
+    base="$(git rev-parse HEAD)"
 
-    # run_case <名字> <车道号|-|off> <期望退出码> <输出里必须出现的字串> <路径...>
+    # 用例之间必须互不影响。这套夹具已经三次因为状态泄漏给出假结果：上一个用例暂存的路径
+    # 被下一个用例的 commit 一起带走、造出「本次提交为空」的假绿。而这正是多提交序列用例
+    # （发布归属表、将来的 grants 三态）最常见的形状，所以隔离要做在框架层，不能靠每个用例
+    # 自己记得收尾。fresh 把 HEAD、索引、工作区一起拉回夹具基线，未跟踪物一并清掉；
+    # $scratch 在仓库外，不受影响。
+    fresh() {
+        git reset -q --hard "$base"
+        git clean -qfd
+        # 钩子在 .git/hooks 里，reset/clean 都碰不到；有用例会故意删掉 commit-msg 来验证
+        # 「缺钩子时动用授权被拦」，删完得还回来，否则后面每个动用授权的用例都被那条规则拦。
+        [ -f "$(git rev-parse --git-dir)/hooks/commit-msg" ] || install_fixture_hooks
+    }
+
+    # check <名字> <期望退出码> <字串；前缀 ! 表示必须不出现> <实际退出码> <输出>
+    check() {
+        local name="$1" want="$2" needle="$3" code="$4" out="$5"
+        if [ "$code" != "$want" ]; then
+            echo "  失败 $name：期望退出码 $want，实际 $code"
+            printf '%s\n' "$out" | sed 's/^/        /'
+            failures=$((failures + 1))
+            return
+        fi
+        if [ -n "$needle" ]; then
+            case "$needle" in
+                "!"*)
+                    if printf '%s' "$out" | grep -qF -- "${needle#!}"; then
+                        echo "  失败 $name：输出里不该出现「${needle#!}」"
+                        printf '%s\n' "$out" | sed 's/^/        /'
+                        failures=$((failures + 1))
+                        return
+                    fi
+                    ;;
+                *)
+                    if ! printf '%s' "$out" | grep -qF -- "$needle"; then
+                        echo "  失败 $name：输出里没有「$needle」"
+                        printf '%s\n' "$out" | sed 's/^/        /'
+                        failures=$((failures + 1))
+                        return
+                    fi
+                    ;;
+            esac
+        fi
+        echo "  OK   $name"
+    }
+
+    # run_case       —— 自带 fresh，适用于不需要预先改工作区的用例（绝大多数）
+    # run_case_dirty —— 调用方已经 fresh 过并布置了工作区（改归属表、改配置），不要再重置
+    #
+    # <名字> <车道号|-|off> <期望退出码> <字串；前缀 ! 表示禁止出现> <路径...>
     run_case() {
+        fresh
+        run_case_dirty "$@"
+    }
+    run_case_dirty() {
         local name="$1" lane="$2" want="$3" needle="$4"; shift 4
-        git read-tree HEAD
         local p
         for p in "$@"; do
             git update-index --add --cacheinfo "100644,$blob,$p"
@@ -41,19 +114,7 @@ main() {
         else
             out="$(PARALLEL_LANE="$lane" bash "$GUARD" hook 2>&1)" && code=0 || code=$?
         fi
-        if [ "$code" != "$want" ]; then
-            echo "  失败 $name：期望退出码 $want，实际 $code"
-            printf '%s\n' "$out" | sed 's/^/        /'
-            failures=$((failures + 1))
-            return
-        fi
-        if [ -n "$needle" ] && ! printf '%s' "$out" | grep -qF "$needle"; then
-            echo "  失败 $name：输出里没有「$needle」"
-            printf '%s\n' "$out" | sed 's/^/        /'
-            failures=$((failures + 1))
-            return
-        fi
-        echo "  OK   $name"
+        check "$name" "$want" "$needle" "$code" "$out"
     }
 
     echo "==> ownership-gate 自检（临时仓库 $tmp）"
@@ -101,9 +162,263 @@ main() {
     run_case "归属表里没有的车道只按台账判" I-NEW 0 "全部在 \`I-NEW\` 的归属内" \
         "dev/parallel/车道/I-NEW.md"
 
-    # 普查：初始提交里埋了一个表外源文件，必须被报出来
+    # —— canonical owner：通配主人不许静默写走别人精确点名的文件 ——
+    # 判定曾经用「命中过我的任何一条通配」，于是保护只在一个方向有效：`Core/Math/**` 的
+    # 主人可以提交精确属于别人的 `Core/Math/Fixed64.cs`，而反向会被拦。
+    run_case "通配主人不许提交别人精确点名的文件" I-CORE 1 "属于 I-WEAPON" \
+        Src/Code/Core/Math/Fixed64.cs
+    run_case "精确主人自己提交得了" I-WEAPON 0 "全部在 \`I-WEAPON\` 的归属内" \
+        Src/Code/Core/Math/Fixed64.cs
+    run_case "同一目录下没被别人点名的文件仍归通配主人" I-CORE 0 "全部在 \`I-CORE\` 的归属内" \
+        Src/Code/Core/Math/Vector2.cs
+
+    # —— 无主路径：是违规，但不是一个车道 ——
+    run_case "无主路径单独报，不混进车道归属" I-CI 1 "不在归属表任何一行内" \
+        Tools/check.sh Src/Code/Orphan/Lost.cs
+    run_case "无主路径不把横跨度推高到阈值" I-CI 1 "!横跨 3 个车道" \
+        Tools/check.sh docs/design.md Src/Code/Orphan/Lost.cs
+
+    # —— 歧义路径同样不是一个车道：不能让归属表自己的毛病去推高最硬的那条判据 ——
+    # 歧义要被闸看见就必须先发布（hook 读 HEAD），所以这两例自己布置 HEAD，
+    # 用 run_case_dirty——run_case 会 fresh 回基线，把这次发布重置掉。
+    fresh
+    printf '| `I-DUP` | `Core/Math/**` |\n' >> dev/parallel/协作规则.md
+    git add dev/parallel/协作规则.md
+    git commit -q -m "fixture: ambiguous ownership for spread"
+    run_case_dirty "歧义路径单独报，不混进车道归属" I-CI 1 "归属有歧义" \
+        Tools/check.sh Src/Code/Core/Math/Vector2.cs
     git read-tree HEAD
-    local out
+    run_case_dirty "歧义路径不把横跨度推高到阈值" I-CI 1 "!横跨 3 个车道" \
+        Tools/check.sh docs/design.md Src/Code/Core/Math/Vector2.cs
+
+    local out code
+
+    # —— 重命名：git 默认只显示目标路径，会把「搬走别人的文件」伪装成自己地盘的新增 ——
+    fresh
+    mkdir -p Tools
+    git mv docs/README.md Tools/README.md
+    out="$(PARALLEL_LANE=I-CI bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "重命名搬走别人的文件会被拦" 1 "属于 G" "$code" "$out"
+
+    # —— hook 的权限输入取 HEAD：工作区改配置/归属表不能给自己授权 ——
+    fresh
+    git update-index --add --cacheinfo "100644,$blob,docs/design.md"
+    printf '{ "project": "T", 这不是 JSON\n' > dev/parallel/parallel.json
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "工作区配置损坏不影响 hook 的已发布权限" 1 "属于 G" "$code" "$out"
+
+    fresh
+    git update-index --add --cacheinfo "100644,$blob,docs/design.md"
+    printf '| `I-CORE` | `docs/design.md` |\n' >> dev/parallel/协作规则.md
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "工作区归属表不能给车道自授权" 1 "属于 G" "$code" "$out"
+
+    # 已发布配置本身损坏时仍必须失败开放：1 是 Python 未捕获异常的码，不能表示「拦截」。
+    local good_head
+    good_head="$(git rev-parse HEAD)"
+    printf '{ "project": "T", 这不是 JSON\n' > dev/parallel/parallel.json
+    git add dev/parallel/parallel.json
+    git commit -q -m "fixture: broken committed config"
+    git read-tree HEAD
+    git update-index --add --cacheinfo "100644,$blob,docs/design.md"
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "已发布配置损坏时放行并报警" 0 "闸判不了" "$code" "$out"
+    git reset -q --hard "$good_head"
+
+    # 闸本身被改坏（同样返回 1）。改副本，不碰真实的 bin/。
+    mkdir -p "$scratch/brokengate"
+    cp "$HERE"/guard.sh "$HERE"/ownership.py "$HERE"/pa_config.py "$scratch/brokengate/"
+    printf '\nthis is not python(\n' >> "$scratch/brokengate/ownership.py"
+    out="$(PARALLEL_LANE=I-CORE bash "$scratch/brokengate/guard.sh" hook 2>&1)" && code=0 || code=$?
+    check "闸被改出语法错误时放行并报警" 0 "闸判不了" "$code" "$out"
+
+    # 退出码映射表本身：拦截只认 10，其余一律放行
+    mkdir -p "$scratch/stubgate"
+    cp "$HERE/guard.sh" "$scratch/stubgate/"
+    stub() { printf '#!/usr/bin/env python3\nimport sys\nsys.exit(%s)\n' "$1" > "$scratch/stubgate/ownership.py"; }
+    stub 10
+    out="$(bash "$scratch/stubgate/guard.sh" hook 2>&1)" && code=0 || code=$?
+    check "退出码 10 → 拦截" 1 "" "$code" "$out"
+    stub 0
+    out="$(bash "$scratch/stubgate/guard.sh" hook 2>&1)" && code=0 || code=$?
+    check "退出码 0 → 放行" 0 "" "$code" "$out"
+    stub 1
+    out="$(bash "$scratch/stubgate/guard.sh" hook 2>&1)" && code=0 || code=$?
+    check "退出码 1（Python 异常）→ 放行并报警" 0 "闸判不了" "$code" "$out"
+    stub 127
+    out="$(bash "$scratch/stubgate/guard.sh" hook 2>&1)" && code=0 || code=$?
+    check "退出码 127（python3 不在 PATH）→ 放行并报警" 0 "闸判不了" "$code" "$out"
+
+    # —— review 档恒返 0：拦不拦只由 hook 决定，否则 verify 会被短路掉 ——
+    fresh
+    git update-index --add --cacheinfo "100644,$blob,docs/design.md"
+    git update-index --add --cacheinfo "100644,$blob,Tools/check.sh"
+    out="$(env -u PARALLEL_LANE bash "$GUARD" review 2>&1)" && code=0 || code=$?
+    check "review 档未设车道跨车道也返 0" 0 "横跨" "$code" "$out"
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" review 2>&1)" && code=0 || code=$?
+    check "review 档越界也返 0" 0 "不属于" "$code" "$out"
+
+    # —— lint：只报同等具体度的多命中，不报「精确压过通配」这种刻意允许的重叠 ——
+    fresh
+    out="$(bash "$GUARD" lint 2>&1)" && code=0 || code=$?
+    check "lint：无歧义时通过" 0 "不存在 canonical owner 歧义" "$code" "$out"
+    check "lint：不把精确压过通配当歧义" 0 "判定无歧义" "$code" "$out"
+    check "lint：无主文件不被说成已有唯一主人" 0 "尚无 canonical owner" "$code" "$out"
+    fresh
+    printf '| `I-DUP` | `Core/Math/**` |\n' >> dev/parallel/协作规则.md
+    out="$(bash "$GUARD" lint 2>&1)" && code=0 || code=$?
+    check "lint：同等具体度多命中被报出" 1 "同时命中 I-CORE、I-DUP" "$code" "$out"
+
+    # lint 是全表体检，但 hook 自己也必须阻断本次提交里已经识别出的歧义，不能让并列双方都写。
+    printf '| `I-DUP` | `Core/Math/**` |\n' >> dev/parallel/协作规则.md
+    git add dev/parallel/协作规则.md
+    git commit -q -m "fixture: ambiguous ownership"
+    echo "// changed" > Src/Code/Core/Math/Vector2.cs
+    git add Src/Code/Core/Math/Vector2.cs
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "hook：歧义路径对原车道也拦截" 1 "归属有歧义" "$code" "$out"
+    out="$(PARALLEL_LANE=I-DUP bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "hook：歧义路径对新增车道也拦截" 1 "归属有歧义" "$code" "$out"
+    git reset -q --hard "$good_head"
+
+    # 没有归属表时不能把「零个歧义」说成「每个文件都有唯一主人」。
+    mkdir -p "$scratch/unconfigured"
+    (
+        cd "$scratch/unconfigured"
+        git init -q
+        git config user.email selftest@parallel-a2a
+        git config user.name selftest
+        echo x > x.txt
+        git add x.txt
+        git commit -q -m fixture
+    )
+    out="$(cd "$scratch/unconfigured" && bash "$GUARD" lint 2>&1)" && code=0 || code=$?
+    check "lint：没有归属表时明确失败而非假绿" 1 "没解析出任何车道" "$code" "$out"
+
+    # —— 权限输入从 HEAD 读：工作区里的归属表与配置不能用来给自己授权 ——
+    fresh
+    git update-index --add --cacheinfo "100644,$blob,docs/design.md"
+    printf '| `I-CORE` | `docs/**` |\n' >> dev/parallel/协作规则.md
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "工作区改归属表不能自授权" 1 "属于 G" "$code" "$out"
+
+    fresh
+    git update-index --add --cacheinfo "100644,$blob,docs/design.md"
+    python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("dev/parallel/parallel.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+d["arbiterLane"] = "I-CORE"          # 把自己改成仲裁车道，试图拿到逐文件软拦
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "工作区改 arbiterLane 不能自授权" 1 "属于 G" "$code" "$out"
+
+    # 本地把 wideThreshold 改成 99 想让横跨判据失效——配置同样只认 HEAD
+    fresh
+    python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("dev/parallel/parallel.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+d["ownership"]["wideThreshold"] = 99
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    run_case_dirty "工作区改 wideThreshold 不能解除横跨拦截" I-CI 1 "横跨 3 个车道" \
+        Tools/check.sh docs/design.md Src/Code/Core/Sim/Combat/DirectFire.cs
+    git read-tree HEAD
+    run_case_dirty "配置有未提交改动时明确提示" I-CI 1 "parallel.json 有未提交改动" \
+        Tools/check.sh docs/design.md Src/Code/Core/Sim/Combat/DirectFire.cs
+
+    # PARALLEL_CONFIG 在门禁档被忽略：车道能把它指向自己有权提交的文件（台账），里面写上
+    # "arbiterLane": "<自己>"，提交后每次带上这个变量就成了仲裁车道。曾经这条是「仍然生效」。
+    fresh
+    mkdir -p dev/parallel/车道
+    printf '{"project":"Fixture","laneDir":"dev/parallel","arbiterLane":"I-CORE","rulesFile":"车道/I-CORE.md"}\n' \
+        > dev/parallel/车道/I-CORE.md
+    git add dev/parallel/车道/I-CORE.md
+    git commit -q -m "台账里藏了一份配置"
+    git read-tree HEAD
+    git update-index --add --cacheinfo "100644,$blob,docs/design.md"
+    out="$(PARALLEL_CONFIG=dev/parallel/车道/I-CORE.md PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" \
+        && code=0 || code=$?
+    check "PARALLEL_CONFIG 指向自己的文件不能自封仲裁车道" 1 "属于 G" "$code" "$out"
+    check "门禁档明确说明忽略 PARALLEL_CONFIG" 1 "忽略 PARALLEL_CONFIG" "$code" "$out"
+
+    # 钉住的配置路径生效：git config parallel.config 指向一份 HEAD 里的配置
+    fresh
+    mkdir -p coord2
+    python3 - <<'EOF'
+import json
+d = json.load(open("dev/parallel/parallel.json")); d["arbiterLane"] = "I-CI"
+json.dump(d, open("coord2/parallel.json", "w"), ensure_ascii=False)
+EOF
+    git add coord2/parallel.json
+    git commit -q -m "另一份配置：仲裁车道是 I-CI"
+    git config parallel.config coord2/parallel.json
+    git read-tree HEAD
+    run_case_dirty "git config 钉住的配置路径优先于固定位置" I-CI 0 "是仲裁车道" docs/design.md
+    git config --unset parallel.config
+    git read-tree HEAD
+    run_case_dirty "解除钉住后回到固定位置的配置" I-CI 1 "属于 G" docs/design.md
+
+    # 多份自证配置：把固定位置的挪走，再让两个目录各自证一份 → 拦下并指路，不能失败开放
+    fresh
+    git mv dev/parallel/parallel.json dev/parallel/parallel.json.bak
+    mkdir -p coordA coordB
+    printf '{"project":"Fixture","laneDir":"coordA"}\n' > coordA/parallel.json
+    printf '{"project":"Fixture","laneDir":"coordB"}\n' > coordB/parallel.json
+    git add -A
+    git commit -q -m "两份自证配置"
+    git read-tree HEAD
+    run_case_dirty "多份自证配置时拦下并指路" I-CI 1 "install-hook" Tools/check.sh
+    run_case_dirty "多份自证配置不走失败开放" I-CI 1 "!闸判不了" Tools/check.sh
+
+    # 仲裁车道改表：提交前新行不生效并提示，提交后立即生效
+    fresh
+    printf '| `I-NEW2` | `Src/Code/NewArea/**` |\n' >> dev/parallel/协作规则.md
+    git update-index --add --cacheinfo "100644,$blob,Src/Code/NewArea/x.cs"
+    out="$(PARALLEL_LANE=I-NEW2 bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "归属表未提交时新行不生效" 1 "不属于 \`I-NEW2\`" "$code" "$out"
+    check "归属表未提交时给出提示" 1 "归属表有未提交改动" "$code" "$out"
+    # 只提交归属表本身：上面暂存的 NewArea/x.cs 不能被这次「发布」带走，
+    # 否则下一步的索引与 HEAD 相同，判出来是「本次提交为空」。
+    git read-tree HEAD
+    git add dev/parallel/协作规则.md
+    git commit -q -m "发布 I-NEW2 的归属"
+    git read-tree HEAD
+    git update-index --add --cacheinfo "100644,$blob,Src/Code/NewArea/x.cs"
+    out="$(PARALLEL_LANE=I-NEW2 bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "归属表提交后新行立即生效" 0 "全部在 \`I-NEW2\` 的归属内" "$code" "$out"
+
+    # review 是 hook 的预演，必须和它用同一个权威源，否则两者会给出互相矛盾的结论
+    fresh
+    git update-index --add --cacheinfo "100644,$blob,docs/design.md"
+    printf '| `I-CORE` | `docs/**` |\n' >> dev/parallel/协作规则.md
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" review 2>&1)" && code=0 || code=$?
+    check "review 与 hook 同源：工作区改表对它也无效" 0 "属于 G" "$code" "$out"
+
+    # lint 与 map 不做门禁，读工作区——仲裁车道要在提交前看改完之后的表
+    fresh
+    printf '| `I-DUP2` | `Core/Math/**` |\n' >> dev/parallel/协作规则.md
+    out="$(bash "$GUARD" lint 2>&1)" && code=0 || code=$?
+    check "lint 读工作区，未提交的改动也能体检" 1 "I-DUP2" "$code" "$out"
+
+    # HEAD 里还没有归属表时要优雅退化，而不是抛 traceback 走失败开放。
+    fresh
+    git rm -q --cached dev/parallel/协作规则.md
+    git commit -q -m "临时移除归属表"
+    git read-tree HEAD
+    git update-index --add --cacheinfo "100644,$blob,docs/design.md"
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "HEAD 尚无归属表时优雅退化而非 traceback" 1 "只按台账与消息文件判定" "$code" "$out"
+    check "HEAD 尚无归属表时不走失败开放" 1 "!闸判不了" "$code" "$out"
+    # 且不能退回工作区的表——那是唯一没有可信版本的时刻
+    check "HEAD 尚无归属表时不回落工作区" 1 "!属于 G" "$code" "$out"
+
+    grant_cases
+
+    # 普查：初始提交里埋了一个表外源文件，必须被报出来
+    fresh
     out="$(bash "$GUARD" map 2>&1)"
     if printf '%s' "$out" | grep -qF "Src/Code/Orphan/Lost.cs"; then
         echo "  OK   普查报出表外源文件"
@@ -112,6 +427,8 @@ main() {
         printf '%s\n' "$out" | sed 's/^/        /'
         failures=$((failures + 1))
     fi
+
+    installer_cases "$scratch"
 
     if [ "$failures" -gt 0 ]; then
         echo "ownership-gate 自检：$failures 处不符"
@@ -151,7 +468,7 @@ JSON
 | `G` | `docs/**`、根 `INDEX.md`、`dev/parallel/协作规则.md`、`dev/parallel/职责/**`、`README.md`、既有 `dev/reviews/*` 文件的状态划销 |
 | `P-W` 武器设计 | `dev/reviews/2026-09-02-武器提案.md` |
 | `I-CORE` | `Core/Sim/Entities/EntityComponents.cs`、`SimEntityStore.cs`、`Core/Math/**` |
-| `I-WEAPON` | `Core/Sim/Combat/**`、`Tests/{A,B}.cs` |
+| `I-WEAPON` | `Core/Sim/Combat/**`、`Tests/{A,B}.cs`、`Core/Math/Fixed64.cs` |
 | `I-CI` | `Tools/**`、`.github/workflows/ci.yml` |
 
 ## 5 令牌
@@ -162,9 +479,258 @@ JSON
 MD
         echo "// 表外" > Src/Code/Orphan/Lost.cs
         echo "# docs" > docs/README.md
+        # Core/Math/ 下两个真实文件：Fixed64 被 I-WEAPON 精确点名、落在 I-CORE 的通配里，
+        # 用来验证「通配主人不能静默写走别人精确点名的文件」；Vector2 只被通配覆盖，
+        # 用来验证这条修正没把通配主人本来的地盘也收走。lint 需要它们真实存在。
+        mkdir -p Src/Code/Core/Math
+        echo "// 精确点名给 I-WEAPON" > Src/Code/Core/Math/Fixed64.cs
+        echo "// 只被 I-CORE 的通配覆盖" > Src/Code/Core/Math/Vector2.cs
         git add -A
         git commit -q -m "fixture"
+        install_fixture_hooks
     )
+}
+
+# 夹具只装 commit-msg，不装 pre-commit。用例都是显式调 `guard.sh hook` 的，而夹具自己的
+# `git commit`（发布归属表、故意提交坏的 grants.json）不能被闸拦下。commit-msg 必须是
+# install-hook 装的真那份：「动用授权时 commit-msg 钩子必须在」这条规则靠它的存在判定，
+# trailer 的写入也只有让真钩子跑一次 `git commit` 才验得到。曾经夹具从没装过钩子，于是
+# 「缺钩子时被拦」那几例删的是一个不存在的文件——假绿；真动用授权的用例则全部被拦。
+install_fixture_hooks() {
+    bash "$GUARD" install-hook >/dev/null
+    rm -f "$(git rev-parse --git-dir)/hooks/pre-commit"
+}
+
+# —— §3.1 临时归属：授权只有提交进 HEAD 才生效，用一次就自动收回 ——
+# 全部是「验证已发布状态」的用例，所以每例自己 fresh + commit + run_case_dirty（见顶部注释）。
+grant_cases() {
+    local out code
+    # Src/Code/Orphan/Lost.cs 在夹具里是表外文件，正是 §3.1 说的那种「有缺陷却没人有权修」
+    local target="Src/Code/Orphan/Lost.cs"
+
+    fresh
+    run_case_dirty "授权前：表外文件仍然拦" I-CORE 1 "不在归属表任何一行内" "$target"
+
+    # 签发但不提交
+    fresh
+    bash "$GUARD" grant I-CORE "$target" --reason "I-CORE 是该机制的写者" --ref msg.md >/dev/null
+    run_case_dirty "授权未提交时不生效" I-CORE 1 "不在归属表任何一行内" "$target"
+
+    # 提交授权后放行，且不再落进「无主路径」那一段
+    fresh
+    bash "$GUARD" grant I-CORE "$target" --reason "I-CORE 是该机制的写者" --ref msg.md >/dev/null
+    git add dev/parallel/grants.json
+    git commit -q -m "批准 I-CORE 临时修改"
+    git read-tree HEAD
+    run_case_dirty "授权提交后放行" I-CORE 0 "全部在 \`I-CORE\` 的归属内" "$target"
+    git read-tree HEAD
+    run_case_dirty "被授权文件不再被当成无主路径" I-CORE 0 "!不在归属表任何一行内" "$target"
+
+    # 消费：让真的 commit-msg 钩子补 trailer（不手写），落地之后同一张授权失效。
+    # 这一步同时是 commitmsg.py 的唯一端到端验证：部分提交下它读的是 git 给 commit-msg
+    # 设的那份临时索引，判「本车道 + 路径在本次提交里 + 未消费」三条同时成立才写。
+    local gid msg
+    gid="$(python3 -c "
+import json;print(json.load(open('dev/parallel/grants.json'))['grants'][0]['id'])")"
+    git read-tree HEAD
+    # `git commit -- <路径>` 取的是工作区里该文件的内容，不是索引里的 blob：要真改文件。
+    printf '// 修一处缺陷\n' > "$target"
+    PARALLEL_LANE=I-CORE git commit -q -m "修缺陷" -- "$target" >/dev/null 2>&1   # 钩子输出走 stderr
+    msg="$(git log -1 --format=%B)"
+    check "commit-msg 钩子补上 Parallel-Grant trailer" 0 "Parallel-Grant: $gid" 0 "$msg"
+    check "commit-msg 钩子补上 Lane trailer" 0 "Lane: I-CORE" 0 "$msg"
+    git read-tree HEAD
+    # 换一个内容不同的 blob：消费那次提交已经把空 blob 写进 HEAD，再暂存同一个等于没有改动
+    local blob2
+    blob2="$(printf '再改一次\n' | git hash-object -w --stdin)"
+    git update-index --add --cacheinfo "100644,$blob2,$target"
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "用掉一次后授权自动收回" 1 "不在归属表任何一行内" "$code" "$out"
+
+    # lint：已消费条目只提示，不影响退出码
+    out="$(bash "$GUARD" lint 2>&1)" && code=0 || code=$?
+    check "lint 列出已消费授权" 0 "可清理" "$code" "$out"
+    check "lint 不因已消费授权而失败" 0 "" "$code" "$out"
+
+    # 用完之后 `git commit --amend -m` 抹掉 Parallel-Grant trailer，授权不能复活：
+    # 消费判据看的是「被授权车道的提交碰过该路径」（amend 时 commit-msg 仍补 Lane:），不只看那串 id。
+    git read-tree HEAD    # 上一步暂存的 blob2 不能被 amend 一起带进去
+    PARALLEL_LANE=I-CORE git commit --amend -q -m "改口，不带 trailer" >/dev/null 2>&1
+    msg="$(git log -1 --format=%B)"
+    check "amend 后 Parallel-Grant trailer 确实没了（前提）" 0 "!Parallel-Grant" 0 "$msg"
+    git read-tree HEAD
+    git update-index --add --cacheinfo "100644,$blob2,$target"
+    out="$(PARALLEL_LANE=I-CORE bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "amend 抹掉 trailer 后授权仍算已消费" 1 "不在归属表任何一行内" "$code" "$out"
+
+    # 别的车道在无关提交里伪造 Parallel-Grant trailer，不能把别人的授权用掉（拒绝服务）
+    fresh
+    bash "$GUARD" grant I-CORE "$target" --reason "给 I-CORE" --ref msg.md >/dev/null
+    git add dev/parallel/grants.json
+    git commit -q -m "批准"
+    gid="$(python3 -c "
+import json;print(json.load(open('dev/parallel/grants.json'))['grants'][0]['id'])")"
+    git read-tree HEAD
+    mkdir -p Tools && printf 'ci\n' > Tools/check.sh && git add Tools/check.sh
+    PARALLEL_LANE=I-CI git commit -q -m "$(printf '无关提交\n\nParallel-Grant: %s\n' "$gid")" -- Tools/check.sh >/dev/null 2>&1
+    check "伪造 trailer 的提交确实落地了（前提）" 0 "Parallel-Grant" 0 "$(git log -1 --format=%B)"
+    git read-tree HEAD
+    run_case_dirty "别的车道伪造 trailer 不能消费我的授权" I-CORE 0 "全部在 \`I-CORE\` 的归属内" "$target"
+
+    # 硬规则优先于授权：仲裁车道不能授出自己都没有的权限
+    fresh
+    bash "$GUARD" grant I-CORE ./.github/workflows/ci.yml --reason "试图越过硬规则" >/dev/null
+    # 存进 JSON 的路径必须原样保留。曾经这里用 lstrip("./") 归一化，把 .github/ 吃成
+    # github/，授权落在一个不存在的路径上，于是这条用例「通过」了却什么都没验证。
+    out="$(python3 -c "
+import json;print(json.load(open('dev/parallel/grants.json'))['grants'][0]['path'])")"
+    check "授权路径不被规范化吃掉前导点" 0 ".github/workflows/ci.yml" 0 "$out"
+    git add dev/parallel/grants.json
+    git commit -q -m "批准（无效）"
+    git read-tree HEAD
+    run_case_dirty "硬规则路径上的授权无效" I-CORE 1 "只有 \`I-CI\` 能改" .github/workflows/ci.yml
+
+    # 同一路径第二张未消费的授权：签发时就该被拒
+    fresh
+    bash "$GUARD" grant I-CORE "$target" --reason "先批给 I-CORE" >/dev/null
+    out="$(bash "$GUARD" grant I-WEAPON "$target" --reason "抢同一个文件" 2>&1)" && code=0 || code=$?
+    check "同一路径第二张授权被拒" 2 "已经有一张生效中的授权" "$code" "$out"
+
+    # 手工塞进两张时闸要拦——签发端的检查挡不住直接编辑文件
+    fresh
+    bash "$GUARD" grant I-CORE "$target" --reason "第一张" >/dev/null
+    python3 - "$target" <<'PY'
+import json, pathlib, sys, uuid
+p = pathlib.Path("dev/parallel/grants.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+d["grants"].append({"id": str(uuid.uuid4()), "lane": "I-WEAPON",
+                    "path": sys.argv[1], "reason": "手工塞的第二张", "ref": ""})
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    git add dev/parallel/grants.json
+    git commit -q -m "两张授权"
+    git read-tree HEAD
+    run_case_dirty "同一路径多张生效授权被拦" I-CORE 1 "多张未消费的临时归属授权" "$target"
+    out="$(bash "$GUARD" lint 2>&1)" && code=0 || code=$?
+    check "lint 对重复授权返回失败" 1 "违反 §3.1" "$code" "$out"
+
+    # 授权文件写坏：无效的范围只覆盖「依赖授权的提交」，不能拦所有人。
+    # 这和第一批修掉的退出码缺陷同形——「G 改坏一个字符，13 个窗口停工」。
+    fresh
+    printf '{"version": 1, "grants": [{"lane": "I-CORE"}]}\n' > dev/parallel/grants.json
+    git add dev/parallel/grants.json
+    git commit -q -m "坏授权文件"
+    git read-tree HEAD
+    run_case_dirty "坏授权文件不影响无关车道" I-CI 0 "全部在 \`I-CI\` 的归属内" Tools/check.sh
+    git read-tree HEAD
+    run_case_dirty "坏授权文件下申请方被拦并被告知原因" I-CORE 1 "如果你持有" "$target"
+    git read-tree HEAD
+    run_case_dirty "坏授权文件不走失败开放" I-CORE 1 "!闸判不了" "$target"
+
+    # 源头拦：谁正在把坏文件写进 HEAD 就拦谁
+    fresh
+    printf '{"version": 1, "grants": [{"lane": "I-CORE"}]}\n' > dev/parallel/grants.json
+    git add dev/parallel/grants.json
+    out="$(PARALLEL_LANE=G bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "提交坏的 grants.json 被拦" 1 "写进历史" "$code" "$out"
+
+    # 未设车道时不套用授权：否则匿名提交能用授权，而 commit-msg 不写 trailer → 永不消费
+    fresh
+    bash "$GUARD" grant I-CORE "$target" --reason "给具名车道" >/dev/null
+    git add dev/parallel/grants.json
+    git commit -q -m "批准"
+    git read-tree HEAD
+    # 不套用 ⇒ 该路径仍是无主路径（未设车道时无主路径只报不拦，所以退出码是 0）
+    run_case_dirty "未设车道时不套用授权" - 0 "不在归属表任何一行内" "$target"
+
+    # 保护路径：不能把「谁能发授权」本身授出去
+    fresh
+    for protected in dev/parallel/grants.json dev/parallel/parallel.json dev/parallel/协作规则.md .git/config; do
+        out="$(bash "$GUARD" grant I-CORE "$protected" --reason "试图夺权" 2>&1)" && code=0 || code=$?
+        check "不能授权 $protected" 2 "不能授权" "$code" "$out"
+    done
+
+    # commit-msg 钩子缺失时，动用授权的那一次必须被拦
+    fresh
+    bash "$GUARD" grant I-CORE "$target" --reason "要用授权" >/dev/null
+    git add dev/parallel/grants.json
+    git commit -q -m "批准"
+    git read-tree HEAD
+    rm -f "$(git rev-parse --git-dir)/hooks/commit-msg"
+    run_case_dirty "缺 commit-msg 钩子时动用授权被拦" I-CORE 1 "commit-msg 钩子没装" "$target"
+    git read-tree HEAD
+    run_case_dirty "缺 commit-msg 钩子不影响没用授权的提交" I-CI 0 "全部在 \`I-CI\` 的归属内" Tools/check.sh
+    out="$(PARALLEL_LANE=I-CI bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "缺 commit-msg 钩子会被警告" 0 "commit-msg 钩子没装" "$code" "$out"
+
+    # id 与车道号的形状校验
+    fresh
+    printf '{"version": 1, "grants": [{"id": "not-a-uuid", "lane": "I-CORE", "path": "x", "reason": "r"}]}\n' \
+        > dev/parallel/grants.json
+    git add dev/parallel/grants.json
+    out="$(PARALLEL_LANE=G bash "$GUARD" hook 2>&1)" && code=0 || code=$?
+    check "id 必须是 UUID" 1 "必须是 UUID" "$code" "$out"
+
+    # 通配路径不是临时归属该干的事
+    fresh
+    out="$(bash "$GUARD" grant I-CORE 'Src/Code/**' --reason "整片目录" 2>&1)" && code=0 || code=$?
+    check "授权路径必须精确到文件" 2 "必须精确到文件" "$code" "$out"
+    out="$(bash "$GUARD" grant I-CORE "$target" 2>&1)" && code=0 || code=$?
+    check "签发必须写明理由" 2 "--reason 是必填的" "$code" "$out"
+    fresh
+}
+
+# —— 接入器：装到自定义车道目录后配置必须还能被发现，渲染出的 parallel.json 必须是合法 JSON ——
+# init.py 刻意不进 TOOL_FILES，所以 copy 模式的目标仓库里没有它，那种情况下跳过。
+installer_cases() {
+    local scratch="$1" repo="$1/target" quoted="$1/quoted" out code
+    if [ ! -f "$HERE/init.py" ]; then
+        echo "  跳过 接入器用例（init.py 不在 $HERE，这是 copy 模式的目标仓库）"
+        return
+    fi
+
+    mkdir -p "$repo"
+    (cd "$repo" && git init -q && git config user.email selftest@parallel-a2a && git config user.name selftest)
+    python3 "$HERE/init.py" "$repo" --project Demo --lane-dir coord >/dev/null 2>&1
+
+    out="$(cd "$repo" && python3 -c "
+import sys
+sys.path.insert(0, '$HERE')
+import pa_config
+c = pa_config.load()
+print('config=%s' % (c.path.name if c.path else None))
+print('laneDir=%s' % c['laneDir'])
+print('rules=%s' % c.rules_file.is_file())
+" 2>&1)" && code=0 || code=$?
+    check "自定义 laneDir 的配置能被发现" 0 "laneDir=coord" "$code" "$out"
+    check "自定义 laneDir 下归属表路径正确" 0 "rules=True" "$code" "$out"
+
+    # 此前的表现：配置找不到 → 回落 dev/parallel → 归属表解析为空 → 每个车道每次提交都被误拦
+    (cd "$repo" \
+        && printf '| `I-A` | `src/**` |\n' >> coord/协作规则.md \
+        && mkdir -p src && echo x > src/f.txt \
+        && git add -A >/dev/null 2>&1 && git commit -q -m init >/dev/null 2>&1 \
+        && echo y > src/f.txt && git add src/f.txt)
+    out="$(cd "$repo" && PARALLEL_LANE=I-A bash coord/bin/guard.sh hook 2>&1)" && code=0 || code=$?
+    check "自定义 laneDir 下车道提交自己的文件被放行" 0 "全部在 \`I-A\` 的归属内" "$code" "$out"
+
+    [ -f "$repo/coord/bin/init.py" ] \
+        && { echo "  失败 init.py 不该被拷进目标仓库"; failures=$((failures + 1)); } \
+        || echo "  OK   init.py 没被拷进目标仓库"
+
+    mkdir -p "$quoted"
+    (cd "$quoted" && git init -q)
+    python3 "$HERE/init.py" "$quoted" --project 'A"B' >/dev/null 2>&1
+    out="$(python3 -c "
+import json
+print('project=%s' % json.load(open('$quoted/dev/parallel/parallel.json'))['project'])
+" 2>&1)" && code=0 || code=$?
+    check "项目名含引号时 parallel.json 仍是合法 JSON" 0 'project=A"B' "$code" "$out"
+
+    out="$(python3 "$HERE/init.py" "$quoted" --arbiter 'G 主' 2>&1)" && code=0 || code=$?
+    check "非法仲裁车道号被拒" 1 "不是合法车道号" "$code" "$out"
+    out="$(python3 "$HERE/init.py" "$quoted" --lane-dir '../outside' 2>&1)" && code=0 || code=$?
+    check "越出仓库的 lane-dir 被拒" 1 "必须是仓库内的相对路径" "$code" "$out"
 }
 
 main "$@"

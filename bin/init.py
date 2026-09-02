@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,7 +38,11 @@ BIN = LIB / "bin"
 TEMPLATES = LIB / "templates"
 MARKER = "ParallelA2A"
 
-TOOL_FILES = ["a2a", "broker.py", "guard.sh", "ownership.py", "pa_config.py", "selftest.sh", "init.py"]
+# 刻意不含 init.py：它靠 `__file__.parent.parent` 找 templates/，拷进目标仓库的
+# <laneDir>/bin/ 之后那个位置是 <laneDir>/，模板不在那儿。用仓库内那份升级会先撞
+# SameFileError（源与目标同一个文件）再撞模板缺失。升级只能从本库入口执行。
+TOOL_FILES = ["a2a", "broker.py", "commitmsg.py", "grant.py", "guard.sh",
+              "ownership.py", "pa_config.py", "selftest.sh"]
 PORT_RANGE = (8700, 8999)
 
 
@@ -50,14 +55,41 @@ def default_port(project: str) -> int:
     return PORT_RANGE[0] + int.from_bytes(digest[:4], "big") % span
 
 
+PLACEHOLDER_RE = re.compile(r"\{\{[A-Z_]+\}\}")
+
+
 def render(text: str, ctx: dict[str, str]) -> str:
     for k, v in ctx.items():
         text = text.replace("{{" + k + "}}", v)
-    leftover = [tok for tok in ("{{PROJECT}}", "{{LANE_DIR}}", "{{ARBITER}}", "{{A2A_DIR}}")
-                if tok in text]
+    leftover = sorted(set(PLACEHOLDER_RE.findall(text)))
     if leftover:
         raise RuntimeError(f"模板里有没替换的占位符：{leftover}")
     return text
+
+
+def check_args(project: str, lane_dir: str, arbiter: str, tokens: list[str]) -> None:
+    """入参校验。parallel.json 是渲染出来的，所以一个带引号的项目名会生成非法 JSON，
+    而非法 JSON 会让 ownership.py 抛异常——装完之后仓库里每次提交都判不了。
+    转义（下面的 *_JSON）解决了引号，这里再挡住那些无论怎么转义都不该放过的值。"""
+    if not project.strip():
+        sys.exit("--project 不能为空")
+    if "\n" in project or "\r" in project:
+        sys.exit("--project 不能含换行")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", arbiter):
+        sys.exit(f"--arbiter 「{arbiter}」不是合法车道号：只允许字母数字与 . _ -，且不以符号开头。\n"
+                 f"  它会进 laneIdPattern 正则与消息文件名，含空格或元字符会让归属表解析静默失准。")
+    if not lane_dir:
+        sys.exit("--lane-dir 不能为空")
+    if Path(lane_dir).is_absolute() or ".." in Path(lane_dir).parts:
+        sys.exit(f"--lane-dir 「{lane_dir}」必须是仓库内的相对路径，且不含 ..")
+    if len(Path(lane_dir).parts) > 2:
+        print(f"警告：--lane-dir 「{lane_dir}」深于两层，配置自动发现覆盖不到。"
+              f"各车道需要 export PARALLEL_CONFIG={lane_dir}/parallel.json。")
+    if not tokens:
+        print("提示：未配置令牌（--tokens 为空）。没有令牌时协作规则 §5 整节不适用。")
+    for t in tokens:
+        if "`" in t or "\n" in t:
+            sys.exit(f"令牌名「{t}」不能含反引号或换行：它要写进协作规则 §5 的 Markdown 表格。")
 
 
 class Installer:
@@ -70,6 +102,7 @@ class Installer:
         arbiter = args.arbiter
         tokens = [t.strip() for t in args.tokens.split(",") if t.strip()]
         project = args.project or self.root.name
+        check_args(project, lane_dir, arbiter, tokens)
         port = args.port or default_port(project)
         a2a_dir = f"{lane_dir}/bin"
         self.lane_dir_rel = lane_dir
@@ -82,6 +115,13 @@ class Installer:
             "A2A_DIR": a2a_dir,
             "ARBITER": arbiter,
             "PORT": str(port),
+            # parallel.json 是按文本模板渲染的，所以进 JSON 的值必须自带引号并转义好；
+            # 裸替换会让「项目名里有个引号」这种小事生成非法配置、装完无法提交。
+            "PROJECT_JSON": json.dumps(project, ensure_ascii=False),
+            "LANE_DIR_JSON": json.dumps(lane_dir, ensure_ascii=False),
+            "ARBITER_JSON": json.dumps(arbiter, ensure_ascii=False),
+            "LANE_ID_PATTERN_JSON": json.dumps(
+                f"^({re.escape(arbiter)}|[A-Z]+-[A-Z0-9]+)$", ensure_ascii=False),
             "TOKENS_JSON": json.dumps(tokens, ensure_ascii=False),
             "VERIFY_JSON": json.dumps(args.verify or "", ensure_ascii=False),
             "TOKENS_TABLE": "\n".join(
@@ -190,14 +230,15 @@ class Installer:
         ld, a2a, arb = self.lane_dir_rel, self.a2a_dir_rel, self.arbiter
         print()
         print("接入完成。接下来要人（或仲裁车道）做的事：")
-        print(f"  1. 打开 {ld}/协作规则.md §3，把归属表填满：每个车道一行，路径零重叠。")
+        print(f"  1. 打开 {ld}/协作规则.md §3，把归属表填满：每个车道一行，每个文件要有唯一的 canonical owner")
+        print(f"     （允许「精确路径压过通配」这一种重叠；两条同等具体的条目盖住同一文件就是歧义，闸会拦住双方）。")
         print(f"     若代码集中在某个前缀下（如 src/），把它写进 {ld}/parallel.json 的 ownership.codePrefix，")
         print(f"     并把不该补前缀的顶级目录列进 ownership.topLevel。")
         print(f"  2. §5 令牌表：为每张令牌写清覆盖范围与理由。§9 波次表：写清谁能同时开。")
         print(f"  3. 每个车道写一份 {ld}/职责/<车道号>.md（照 _模板.md），并登记进 职责/总表.md。")
         print(f"  4. 自检：bash {a2a}/guard.sh selftest && python3 {a2a}/broker.py --selftest")
-        print(f"  5. 装归属闸钩子（共用目录只装一次）：bash {a2a}/guard.sh install-hook")
-        print(f"  6. 普查归属覆盖：bash {a2a}/guard.sh map")
+        print(f"  5. 装钩子（pre-commit 与 commit-msg，共用目录只装一次）：bash {a2a}/guard.sh install-hook")
+        print(f"  6. 普查归属覆盖：bash {a2a}/guard.sh map；体检归属表歧义：bash {a2a}/guard.sh lint")
         print(f"  7. 开工：仲裁窗口起 broker `python3 {a2a}/broker.py`；每个车道窗口第一句「你的职责是 <车道号>」。")
         if not (self.root / "CLAUDE.md").exists():
             print(f"  提示：Claude Code 读的是 CLAUDE.md，可以 `ln -s AGENTS.md CLAUDE.md` 共用一份。")
