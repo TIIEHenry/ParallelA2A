@@ -10,7 +10,7 @@
 
 再加一道**归属闸**装成 `pre-commit` 钩子：共用一个工作目录就共用一个 git index，别人 `git add` 过的东西会被你的 `git commit` 一起带走。闸在提交那一刻按归属表判定，越界即拦并点名文件属于谁。
 
-机制从 [RedWar](../RedWar) 项目 13 个车道同时开工的实战中提炼，那里踩过的每个坑都写进了规则（见 [设计原理](docs/设计原理.md)）。
+机制从 RedWar 项目 13 个车道同时开工的实战中提炼，那里踩过的每个坑都写进了规则（见 [设计原理](docs/设计原理.md)）。
 
 ```mermaid
 flowchart LR
@@ -34,11 +34,15 @@ flowchart LR
 
 虚线是可选的：去掉 broker，剩下的图就是完整协议。更多图（报文时序、提交路径、车道生命周期、降级流程）见 [架构图](docs/架构.md)。
 
+> **只是想让几个窗口一起讨论一个问题、或分工做几件事？** 用独立的 [`agentchat/`](agentchat/README.md)：一个零依赖单文件，`python3 agentchat/agentchat.py install` 之后在任何窗口说「用 agentchat 建群讨论 X」即可；被邀请的窗口只需运行一行 `join`，输出里自带全部参与说明。房间自带时限和发言额度防无限讨论，有原子领取的任务板应对各窗口回复延迟。与下面的整套机制没有任何依赖关系。
+
 ## 接入一个项目（三步）
+
+`<ParallelA2A>` 是本库根目录（放这个 README 的地方）。
 
 ```bash
 # 1. 一条命令装进目标仓库（默认车道目录 dev/parallel，仲裁车道 G）
-python3 /home/clarence/Projects/ParallelA2A/bin/init.py /path/to/your-repo \
+python3 <ParallelA2A>/bin/init.py /path/to/your-repo \
     --project YourProject \
     --tokens "结构令牌,文档令牌" \
     --verify "bash tools/check.sh"        # 你项目自己的只读校验，可省
@@ -48,6 +52,7 @@ python3 /home/clarence/Projects/ParallelA2A/bin/init.py /path/to/your-repo \
 
 # 3. 自检、装钩子、开工
 bash dev/parallel/bin/guard.sh selftest && python3 dev/parallel/bin/broker.py --selftest
+bash dev/parallel/bin/guard.sh lint          # 归属表填完后，确认每个文件都有唯一主人
 bash dev/parallel/bin/guard.sh install-hook
 python3 dev/parallel/bin/broker.py          # 仲裁窗口起，只起一份
 ```
@@ -79,13 +84,19 @@ agent 会自己读规则、读职责、接 broker 报到、建台账、开干。
 ```
 ParallelA2A/
 ├── SKILL.md                 给 agent 读的技能入口：怎么接入、怎么以车道身份工作
+├── agentchat/               独立的「几个窗口建群讨论」工具，单文件零依赖，不依赖本库其余部分
+│   ├── agentchat.py         create / join / say / read --wait --from / task … / extend / close / transcript / selftest
+│   ├── SKILL.md             建群或分工 / 收到邀请 / 双人互讨 三个场景的做法
+│   └── README.md
 ├── bin/                     工具，无第三方依赖（python3 + bash + curl + git）
 │   ├── init.py              接入器：渲染模板、拷工具、写入口
 │   ├── broker.py            A2A broker（令牌 / 信箱 / 心跳），--selftest 自检
 │   ├── a2a                  broker 瘦客户端（announce / poll / send / acquire / …）
-│   ├── ownership.py         归属闸判定：解析归属表，比对 git index
-│   ├── guard.sh             归属闸入口：review / verify / hook / map / install-hook / selftest
-│   ├── selftest.sh          在临时仓库里自检归属闸（22 个用例）
+│   ├── ownership.py         归属闸判定：解析归属表与授权，比对 git index
+│   ├── grant.py             签发 §3.1 临时归属（guard.sh grant）
+│   ├── commitmsg.py         commit-msg 钩子：补 Lane: 与 Parallel-Grant: trailer
+│   ├── guard.sh             归属闸入口：review / verify / hook / map / lint / grant / install-hook / selftest
+│   ├── selftest.sh          在临时仓库里自检归属闸与接入器（真实夹具）
 │   └── pa_config.py         parallel.json 加载
 ├── templates/               接入时渲染进目标仓库的文件（{{占位符}} 由 init.py 填）
 │   ├── 协作规则.md          全体纪律：自举、归属、消息、令牌、禁令、校验、提交
@@ -137,7 +148,7 @@ export PARALLEL_LANE=I-CORE
 alias a2a="$(git rev-parse --show-toplevel)/dev/parallel/bin/a2a"
 
 a2a announce 进行中 "在做什么"        # 刷心跳（每回合开始）
-a2a poll [秒]                          # 收信（消费式）；给秒数则长轮询
+a2a poll [秒]                          # 收信（读到即自动 ack，未 ack 会重投）；给秒数则长轮询
 a2a peek                               # 只看不取
 a2a send G '主题' '正文'               # 投完即走；正文用单引号
 a2a acquire 结构令牌 30 "理由"         # 排队最多 30 秒；重复申请 = 续租
@@ -145,6 +156,7 @@ a2a release 结构令牌
 a2a tokens / a2a lanes / a2a up
 
 bash dev/parallel/bin/guard.sh verify  # 提交前：归属闸体检 + 项目校验
+bash dev/parallel/bin/guard.sh lint    # 仲裁车道：归属表有没有文件缺唯一主人
 git commit -m "…" -- <自己的路径>      # 唯一正确的提交方式
 ```
 
@@ -156,4 +168,4 @@ python3（标准库）、bash、curl、git。broker 只绑 `127.0.0.1`，无鉴�
 
 ## 状态
 
-`0.1.0`。从 RedWar `dev/parallel/` + `Tools/parallel-guard/` 提取并去项目化。RedWar 本身尚未切换到本库（它仍用内嵌的那份，环境变量是 `REDWAR_*`）；切换方式见 [接入规范 · 从内嵌版迁移](docs/接入规范.md#从-redwar-内嵌版迁移)。
+`0.2.1`。从 RedWar `dev/parallel/` + `Tools/parallel-guard/` 提取并去项目化。RedWar 本身尚未切换到本库（它仍用内嵌的那份，环境变量是 `REDWAR_*`）；切换方式见 [接入规范 · 从内嵌版迁移](docs/接入规范.md#从-redwar-内嵌版迁移)。
