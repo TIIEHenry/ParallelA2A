@@ -1,0 +1,47 @@
+name: selftest
+
+# 这个项目把「一个永远报绿的检查比没有检查更糟」写进了设计原理，却一直没在 CI 里跑
+# 自己的自检。本轮四个「实现与设计声明矛盾」的缺陷全部躲过了一套 100% 通过的自检，
+# 共同原因是夹具不够真实——所以这里跑的两套自检都必须是真实夹具（真 git mv、真坏配置、
+# 真并发客户端），加了 CI 只是让它们每次改动都跑一遍。
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境（工具只依赖 python3 + bash + curl + git）
+        run: |
+          python3 --version
+          git --version
+          bash --version | head -1
+
+      - name: 归属闸自检（含重命名、退出码映射、lint、接入器）
+        run: bash bin/selftest.sh
+
+      - name: broker 自检（并发争抢、长轮询、项目隔离）
+        run: python3 bin/broker.py --selftest
+
+      - name: agentchat 自检（多进程并发写、等待被唤醒、关闭即唤醒）
+        run: python3 agentchat/agentchat.py selftest
+
+      # 刻意不在这里跑 `guard.sh lint`：本库还没接入自己（没有 dev/parallel/），
+      # 那样跑出来的 lint 什么都不验证，加个 `|| true` 更是会让人误以为「lint 在 CI 里过了」。
+      # lint 自身的行为由 selftest.sh 的三个用例覆盖。本库接入自己之后再把它加回来。
+
+      - name: 文档里不该再有硬编码的本机绝对路径
+        # 排除 __pycache__：前面的自检步骤会 import pa_config，生成的 .pyc 里嵌着构建机的
+        # 绝对路径，那不是源码问题。同理跳过二进制文件。
+        run: |
+          if grep -rn "/home/" README.md SKILL.md docs/ templates/ bin/ agentchat/ \
+               --binary-files=without-match --exclude-dir=__pycache__ ; then
+            echo "::error::文档或工具里出现了硬编码的本机路径，换成相对写法"
+            exit 1
+          fi
+          echo "OK：无硬编码本机路径"
