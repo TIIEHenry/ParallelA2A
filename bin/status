@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# 上线情况：给**人**用的入口。你想知道现在几个窗口在干活、谁没起来、谁卡住了，跑这个。
+#
+#   bash dev/parallel/bin/status              看一眼当前情况
+#   bash dev/parallel/bin/status --watch      盯着看，每 30 秒自动重刷（Ctrl-C 退出）
+#   bash dev/parallel/bin/status --watch 10   自己定间隔
+#   bash dev/parallel/bin/status -C ~/repo    人不在仓库里时指明仓库
+#
+# 它和仲裁车道每轮跑的 `guard.sh roster` 是同一份判定，区别只在谁来跑：
+#
+#   - 仲裁车道跑 `guard.sh roster --write`，把结果写进 broker-state/点名.md，然后接着干活。
+#     那份文件只在它跑的那一刻是新的。
+#   - 你跑这个脚本，是**现问现答**——不用等任何 agent 的下一个回合。
+#
+# 所以「点名.md 里写的和这里不一样」不是矛盾：前者是仲裁车道上一轮看到的，这里是此刻。
+#
+# 退出码（写脚本才需要看）：0 一切正常 · 1 有事要你动手 · 2 用法错 · 3 broker 没起来。
+#
+# 输出的每一档什么意思、参数全表、常见情况：docs/上线情况.md（在 ParallelA2A 库里）。
+set -uo pipefail
+
+# 不用 readlink -f：macOS 自带的 BSD readlink 没有 -f，失败被内层 $(...) 吞掉后 dirname
+# 得到 "."，脚本就会去当前目录找 roster.py。dirname + cd + pwd 对 copy 与 link 两种模式都对。
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+case "${1:-}" in
+    -h|--help|help)
+        sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+esac
+
+# --watch 不带秒数时 argparse 的 const 生效，所以这里原样透传就行。
+exec python3 "$HERE/roster.py" "$@"

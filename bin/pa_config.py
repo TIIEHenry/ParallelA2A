@@ -50,6 +50,11 @@ DEFAULTS: dict = {
         "awakeSeconds": 120,
         # poll 取走的消息要在这么多秒内 ack，否则视为客户端没收到、下次 poll 重投。
         "ackSeconds": 60,
+        # 长轮询收到第一条后再安静这么多秒才返回，让错开几秒到达的几封信攒成一批（0 = 有就返回）。
+        # 几个车道的回合是错开的，逐封返回会让 agent 每封信烧一整轮。只对 waitSeconds > 0 的 poll 生效。
+        "settleSeconds": 10,
+        # 随 poll 一起返回的房间事件（令牌变更、车道状态变更）最多留多少条。
+        "eventsKeep": 500,
         # announce 上报的 state 含这些字串之一时不再续租：交付后忘了 release 的令牌
         # 不该被待命循环的心跳永久续下去，让它按租约自然到期。
         "noRenewStates": ["待交付", "已交付", "待命"],
@@ -157,6 +162,129 @@ def _git_blob(root: Path, revision: str, rel: str) -> str | None:
         cwd=root, capture_output=True, text=True,
     )
     return proc.stdout if proc.returncode == 0 else None
+
+
+def _is_git_repo(root: Path) -> bool:
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
+                              capture_output=True, text=True)
+    except FileNotFoundError:
+        return False
+    return proc.returncode == 0
+
+
+def _status_xy(root: Path, rel: str) -> str:
+    """`git status --porcelain` 对这一个路径的两个状态位：X 是暂存区相对 HEAD，Y 是工作区相对暂存区。
+    没有改动返回两个空格。比较文件内容不够：工作区把文件删了、或改动只 `git add` 了没提交，
+    单看工作区文本都会漏报。"""
+    proc = subprocess.run(["git", "status", "--porcelain=v1", "--untracked-files=all", "--", rel],
+                          cwd=root, capture_output=True, text=True)
+    line = proc.stdout.split("\n", 1)[0] if proc.returncode == 0 else ""
+    return line[:2] if len(line) >= 2 else "  "
+
+
+def _uncommitted_note(root: Path, rel: str, revision: str, in_head: bool) -> str:
+    """rel 相对 HEAD 有什么未提交的差异，用一句人话说出来；没有差异返回空串。"""
+    xy = _status_xy(root, rel)
+    x, y = xy[0], xy[1]
+    if not in_head:
+        if xy == "??":
+            return f"{rel} 还没提交进 {revision}——门禁看不到它，按「没有」处理；提交后才生效"
+        if x == "A":
+            return f"{rel} 已暂存但还没提交进 {revision}——门禁看不到它，按「没有」处理；提交后才生效"
+        return ""
+    parts = []
+    if x == "D":
+        parts.append("暂存区里已删除")
+    elif x == "M":
+        parts.append("暂存区有未提交改动")
+    if y == "D":
+        parts.append("工作区里已删除")
+    elif y == "M":
+        parts.append("工作区有未提交改动")
+    if not parts:
+        return ""
+    return f"{rel} {'、'.join(parts)}，这里按 {revision} 里已提交的版本；门禁也只认那一份"
+
+
+def authority_text(root: Path, path: Path, revision: str = "HEAD") -> tuple[str | None, str]:
+    """权威层文件（归属表、parallel.json、grants.json）的**已提交**内容。
+
+    门禁从 HEAD 判定（0.1.1 起）。任何告诉人或 agent「你能改什么、有哪些车道」的工具都必须读
+    同一份，否则就是双重真相：仲裁车道在工作区改了表还没提交，`a2a brief` 说「能改」，提交却被拦。
+    这个函数是唯一的读法，让「HEAD 是权威」不再是每个读者各自记得的约定。
+
+    返回 (text, note)：text 为 None 表示该修订里没有这个文件；note 非空时是要一并展示给读者的
+    一句话——工作区或暂存区有未提交改动 / 已删除、或文件只在工作区还没提交。不在 git 仓库里时
+    退回工作区内容。
+    """
+    try:
+        rel = path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return (path.read_text(encoding="utf-8") if path.is_file() else None), ""
+    if not _is_git_repo(root):
+        return (path.read_text(encoding="utf-8") if path.is_file() else None), ""
+    committed = _git_blob(root, revision, rel)
+    return committed, _uncommitted_note(root, rel, revision, committed is not None)
+
+
+# 权限输入：改任何一个都会改变门禁的判定，所以它们和归属表同源同节奏——只认 HEAD 里已提交的。
+# 其余键（broker、tokens、verifyCommand）是运行参数，改端口不该要求仲裁车道先提交一次。
+# 这是「权威层尽量小」在配置这一层的最小形态；文件本身还没拆成两节，见设计原理 §9。
+POLICY_KEYS = ("project", "laneDir", "rulesFile", "arbiterLane", "laneIdPattern", "ownership")
+
+
+def load_authority(root: Path | None = None, revision: str = "HEAD") -> tuple[Config, str]:
+    """给 brief / roster 这类「告诉人或 agent 权限现状」的工具用：权限字段取 HEAD，运行参数取工作区。
+
+    只把归属表改成读 HEAD 不够——`rulesFile` 指向哪个文件、`laneIdPattern` 认哪些车道、
+    `arbiterLane` 是谁、`hardRules` 有哪些，全部来自 parallel.json；工作区里改了这几个字段
+    没提交，读者与门禁看到的仍是两个世界。
+
+    返回 (cfg, note)。HEAD 里没有配置时退回工作区并说明（首次接入）；HEAD 里配置有歧义时也退回
+    工作区，note 里带上歧义说明——读者工具不做门禁，不该在这里死掉。工作区配置解析不了时
+    全部字段用 HEAD 的。
+    """
+    root = root or repo_root()
+    working_err = ""
+    try:
+        working = load(root)
+    except (AmbiguousConfigError, ValueError) as exc:
+        working, working_err = None, str(exc)
+    if not _is_git_repo(root):
+        if working is None:
+            raise ValueError(working_err)
+        return working, ""
+    try:
+        committed = load_revision(root, revision)
+    except AmbiguousConfigError as exc:
+        if working is None:
+            raise
+        return working, str(exc)
+    except ValueError as exc:
+        # HEAD 里的配置 JSON 写坏了：门禁那边会失败开放。这里同样退回工作区，但要说出来。
+        if working is None:
+            raise
+        return working, f"{revision} 里的 parallel.json 解析不了（{exc}），这里按工作区；门禁此刻会失败开放"
+    if committed is None:
+        if working is None:
+            raise ValueError(working_err)
+        note = (f"{revision} 尚无 parallel.json——门禁此刻按工作区配置判定（仅用于首次接入），提交后才锁定"
+                if working.path is not None else "")
+        return working, note
+    if working is None:
+        return committed, f"工作区 parallel.json 解析不了（{working_err}），这里全部按 {revision} 已提交版本"
+    data = copy.deepcopy(working.data)
+    changed = [k for k in POLICY_KEYS if data.get(k) != committed.data.get(k)]
+    for k in POLICY_KEYS:
+        data[k] = copy.deepcopy(committed.data[k])
+    cfg = Config(data, root, committed.path)
+    note = ""
+    if changed:
+        rel = committed.path.relative_to(root).as_posix() if committed.path else "parallel.json"
+        note = (f"{rel} 的权限字段 {'、'.join(changed)} 有未提交改动，这里按 {revision} 里已提交的版本；"
+                f"门禁也只认那一份")
+    return cfg, note
 
 
 GRANTS_FILE = "grants.json"

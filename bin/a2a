@@ -125,7 +125,7 @@ for kv in sys.argv[2:]:
     k, _, v = kv.partition("=")
     if k.endswith("Seconds") and v.lstrip("-").isdigit():
         d[k] = int(v)
-    elif k in ("heldTokens", "claimIds"):
+    elif k in ("heldTokens", "claimIds", "fromLanes"):
         d[k] = [x.strip() for x in v.split(",") if x.strip()]
     else:
         d[k] = v
@@ -160,18 +160,30 @@ case "$cmd" in
     subject="${2:?缺少主题}"; body="${3:-}"
     rpc "$(mkdata lane.mail.send "lane=$LANE" "from=$LANE" "to=$to" "subject=$subject" "body=$body")"
     ;;
-  poll)      # poll [等待秒数] [--no-ack]
+  poll)      # poll [等待秒数] [--no-ack] [--from 甲,乙] [--settle 秒]
     need_lane
     # 认领 → 打印 → ack。ack 放在打印之后，挡的是「响应到了但进程在打印前被杀」这一种；
     # 挡不住 `a2a poll | head`——小报文一次 write 就进了管道缓冲，printf 成功返回，head 关掉
     # 读端后剩余内容被内核丢弃，写端无从得知。所以规则仍然是「先完整落盘再过滤」；要自己
     # 掌握 ack 时机（处理完再确认）就用 --no-ack，之后 `a2a ack <claimId,…>`。
-    wait_s=0; auto_ack=1
-    for arg in "$@"; do
-      case "$arg" in --no-ack) auto_ack=0 ;; *) wait_s="$arg" ;; esac
+    wait_s=0; auto_ack=1; from_lanes=""; settle=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --no-ack) auto_ack=0 ;;
+        --from)   from_lanes="${2:?--from 后面要跟车道号，逗号分隔}"; shift ;;
+        --from=*) from_lanes="${1#--from=}" ;;
+        --settle) settle="${2:?--settle 后面要跟秒数}"; need_seconds "$settle"; shift ;;
+        --settle=*) settle="${1#--settle=}"; need_seconds "$settle" ;;
+        *) wait_s="$1" ;;
+      esac
+      shift
     done
     need_seconds "$wait_s"
-    out="$(rpc "$(mkdata lane.mail.poll "lane=$LANE" "waitSeconds=$wait_s")")"; code=$?
+    extra=()
+    [[ -n "$from_lanes" ]] && extra+=("fromLanes=$from_lanes")
+    [[ -n "$settle" ]] && extra+=("settleSeconds=$settle")
+    # ${extra[@]+…}：空数组在 set -u 下直接展开会报 unbound variable（bash < 4.4，macOS 自带的就是）
+    out="$(rpc "$(mkdata lane.mail.poll "lane=$LANE" "waitSeconds=$wait_s" ${extra[@]+"${extra[@]}"})")"; code=$?
     [[ $code -eq 0 ]] || { [[ -n "$out" ]] && printf '%s\n' "$out"; exit $code; }
     # 打印之前先落一份本地副本。终端工具把 poll 挪到后台却没杀掉时，printf 照样成功、ack 照样发出，
     # 而没有任何窗口读到这份输出——消息在 broker 侧走完了正常生命周期，一次都没被 agent 看见。
@@ -183,6 +195,29 @@ case "$cmd" in
       }
     fi
     printf '%s\n' "$out"
+    # 把「别人做了什么」「差谁没回」「你已经空转几轮」用一行人话摆在末尾——agent 只会照着上一条命令的输出行动，
+    # 埋在 JSON 里的字段等于没有。走 stderr，不搅乱把 stdout 当 JSON 用的脚本。
+    printf '%s' "$out" | PA_LANE="$LANE" python3 -c '
+import json, os, sys
+raw = sys.stdin.read()
+raw = raw.split("\n", 1)[1] if "\n" in raw else "{}"
+try:
+    d = json.loads(raw)
+except Exception:
+    sys.exit(0)
+lines = []
+ev = d.get("events") or []
+if ev:
+    lines.append("── 上次以来别人做的事：" + "；".join(e["at"][11:19] + " " + e["text"] for e in ev))
+if d.get("missing"):
+    lines.append("── 还没收到：" + "、".join(d["missing"]) + "。不要为等它们停工；要再等一轮就 a2a poll 90 --from " + ",".join(d["missing"]))
+elif d.get("waitedFor"):
+    lines.append("── " + "、".join(d["waitedFor"]) + " 都已回复")
+n = int(d.get("emptyPolls") or 0)
+if n >= 2 and not d.get("count"):
+    lines.append(f"── 你已连续 {n} 轮空手而归、期间没有发信 / 换状态 / 动令牌。规则：连续两轮零产出不合法——做一件自主任务再回来（待命循环第 2 步），或把它写进台账。")
+if lines:
+    print("\n".join(lines), file=sys.stderr)'
     if [[ $auto_ack -eq 0 ]]; then
       echo "a2a: --no-ack：这批消息尚未确认，处理完要 a2a ack <claimId,…>，否则 ackSeconds 后重投。" >&2
       exit 0
@@ -224,6 +259,79 @@ except Exception as exc:
   lanes)
     rpc "$(mkdata lane.lane.list)"
     ;;
+  brief)     # brief [车道号]   这个车道自己的一页纸：能改什么、握着什么、该怎么等、纪律
+    who="${1:-$LANE}"
+    [[ -n "$who" ]] || die "用法: a2a brief [车道号]（或先 export PARALLEL_LANE）"
+    # 说明写在工具输出里而不是让 agent 去翻 287 行的协作规则——agentchat 的 join 就是这么做的。
+    # 只读：不 announce、不 poll、不动任何状态。broker 在线时顺带列出令牌与未读，离线时静默跳过。
+    status="$(curl -sS -m 3 "$BROKER/status" 2>/dev/null || true)"
+    PA_LANE="$who" PA_STATUS="$status" PA_HERE="$HERE" python3 - <<'PY'
+import json, os, re, sys
+sys.path.insert(0, os.environ["PA_HERE"])
+import pa_config
+# 权限字段（仲裁车道、规则路径、车道号形状、硬规则）取 HEAD，和门禁同一份；broker 地址等运行参数取工作区。
+cfg, cfg_note = pa_config.load_authority()
+lane = os.environ["PA_LANE"]
+root, lane_dir = cfg.root, cfg.lane_dir
+rel = lane_dir.relative_to(root).as_posix() if lane_dir.is_relative_to(root) else str(lane_dir)
+rules = lane_dir / cfg.data["rulesFile"]
+# 读 HEAD 里已提交的归属表，和门禁同一份。曾经这里读工作区：仲裁车道改了表还没提交，brief 说「能改」，
+# 提交却被拦——双重真相。工作区与 HEAD 不一致时 rules_note 会说出来。
+rules_text, rules_note = pa_config.authority_text(root, rules)
+own = []
+if rules_text is not None:
+    own = [col.strip() for lid, col in pa_config.ownership_rows(rules_text, cfg.data["laneIdPattern"]) if lid == lane]
+duty = lane_dir / "职责" / f"{lane}.md"
+ledger = lane_dir / "车道" / f"{lane}.md"
+hard = [r for r in cfg.data["ownership"].get("hardRules") or [] if isinstance(r, dict)]
+is_arb = lane == cfg.arbiter
+print(f"── 你是 {lane}{'（仲裁车道）' if is_arb else ''} · 项目 {cfg.data['project']} · 车道目录 {rel}")
+if own:
+    print("  能改  " + "；".join(own))
+    print("        范围外一个字节都不许改。表外文件要改：发消息给 " + cfg.arbiter + " 申请临时归属（协作规则 §3.1），批下来才动。")
+elif rules_text is not None:
+    print(f"  能改  HEAD 里的归属表没有 {lane} 这一行——先别改任何文件，发消息给 {cfg.arbiter} 让他补表并提交。")
+elif rules.is_file():
+    print(f"  能改  归属未知——{rules_note or '归属表还没提交'}。先别改。")
+else:
+    print(f"  能改  找不到 {rules}，归属未知——先别改。")
+if rules_note and (own or rules_text is not None):
+    print(f"        注意  {rules_note}")
+if cfg_note:
+    print(f"        注意  {cfg_note}")
+if hard:
+    print("  硬规  " + "；".join(f"{r.get('prefix', '?')} 只有 {r.get('lane', '?')} 能改" for r in hard) + "（连仲裁车道也拦）")
+print(f"  职责  {duty.relative_to(root) if duty.is_file() else '（没有 ' + str(duty.relative_to(root)) + '，向 ' + cfg.arbiter + ' 要）'}")
+print(f"  台账  {ledger.relative_to(root)}{'' if ledger.is_file() else '（还没有：按 §0 从模板建）'}——每完成一步划一次；这是你唯一被别人看见的地方")
+print(f"  提交  git commit -m \"…\" -- <只列自己的路径>   禁止 git add -A / add . / commit -a / --amend / stash / checkout / reset")
+print(f"  令牌  {'、'.join(cfg.tokens)}：a2a acquire <令牌> 30 '理由'，拿不到去做别的；握着期间每回合 a2a announce 进行中 '备注' <令牌> 续租；用完立刻 release")
+st = os.environ.get("PA_STATUS") or ""
+try:
+    s = json.loads(st) if st else {}
+except ValueError:
+    s = {}
+if s:
+    mine = [n for n, t in (s.get("tokens") or {}).items() if t.get("holder") == lane]
+    rec = (s.get("lanes") or {}).get(lane) or {}
+    bits = [f"握着 {'、'.join(mine)}" if mine else "没握令牌"]
+    if rec:
+        bits.append(f"状态「{rec.get('state')}」，{rec.get('idleSeconds')} 秒前心跳，未读 {rec.get('pendingMessages', 0)}，连续空轮 {rec.get('emptyPolls', 0)}")
+    else:
+        bits.append("还没 announce 过（点名会把你算成没起来）")
+    print("  现在  broker 在线：" + "；".join(bits))
+else:
+    print("  现在  broker 离线：令牌改由 " + cfg.arbiter + " 书面发放，消息走 " + rel + "/消息/ 文件，不做阻塞会合（§5.1）")
+print("  等待  每回合：a2a announce <一个词的状态> '备注' [令牌…] → a2a poll 90（终端预算 block_until_ms: 100000，前台阻塞，不放后台）")
+print("        poll 攒批返回：收到后再安静 10 秒才交给你，一批一起处理；要等几个人的回信用 --from 甲,乙，到点没到齐会告诉你差谁")
+print("        任何面向用户的文字都等于结束回合。想说的写台账；只有用户明确叫停才停。broker 退出码 3 = 降级走文件，不重试、不自己起 broker")
+if is_arb:
+    print("  检查  你是用户唯一的对话方。别边发现边说：一轮做完再一次说清，问题最多三个。常态用 bin/status --write 落点名，只有退出码 1 才占用回合")
+    print("        收尾或换波次时：python3 " + rel + "/bin/broker.py --transcript > 纪要.md 给用户")
+PY
+    ;;
+  transcript) # transcript [--since ISO]   把 journal 渲染成 Markdown 纪要（不需要 broker 在线）
+    python3 "$HERE/broker.py" --transcript "$@"
+    ;;
   card)
     curl -sS -m 5 "$BROKER/.well-known/agent-card.json" 2>/dev/null | python3 -m json.tool || degrade
     ;;
@@ -248,9 +356,13 @@ ParallelA2A 车道 broker 客户端（broker: $BROKER）
                                               状态用一个词（进行中 / 阻塞 / 待交付 / 已交付 / 待命），句子写进备注；
                                               点名还握着的令牌即顺带续租，状态恰为 待交付/已交付/待命 时不续。
                                               第二个参数正好是令牌名时按令牌处理（备注可省）
-  a2a poll [等待秒数] [--no-ack]              收信箱；给等待秒数则长轮询。打印完自动 ack，未 ack 会重投；
-                                              --no-ack 则处理完自己 a2a ack。接管道过滤前先完整落盘
+  a2a poll [等待秒数] [--no-ack]              收信箱；给等待秒数则长轮询。收到第一封后再安静 10 秒攒成一批才返回
+           [--from 甲,乙] [--settle 秒]        （--settle 0 有就返回）；--from 等到这些车道都来过信才返回，到点没到齐会说差谁。
+                                              末尾顺带列出上次以来别人的令牌/状态变更、你已连续空转几轮。
+                                              打印完自动 ack，未 ack 会重投；--no-ack 则处理完自己 a2a ack。接管道过滤前先完整落盘
   a2a peek                                    只看信箱不取
+  a2a brief [车道号]                          这个车道自己的一页纸：能改什么、握着什么、每回合怎么等、纪律。只读，第一条命令就该跑它
+  a2a transcript [--since ISO]                把 broker 流水渲染成 Markdown 纪要（令牌、消息、状态变更），broker 不在线也能出
   a2a send <车道> <主题> <正文>               投递短消息，投完即走。正文用单引号包裹
   a2a acquire <令牌> [等待秒数] [理由]        申请令牌；不给等待秒数则立即返回；重复申请=续租
   a2a release <令牌>                          释放令牌

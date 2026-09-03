@@ -44,7 +44,7 @@ MARKER = "<!-- ParallelA2A:bootstrap -->"
 # <laneDir>/bin/ 之后那个位置是 <laneDir>/，模板不在那儿。用仓库内那份升级会先撞
 # SameFileError（源与目标同一个文件）再撞模板缺失。升级只能从本库入口执行。
 TOOL_FILES = ["a2a", "broker.py", "commitmsg.py", "grant.py", "guard.sh",
-              "ownership.py", "pa_config.py", "selftest.sh"]
+              "ownership.py", "pa_config.py", "roster.py", "status", "selftest.sh"]
 PORT_RANGE = (8700, 8999)
 
 
@@ -259,7 +259,8 @@ class Installer:
         print(f"  4. 自检：bash {a2a}/guard.sh selftest && python3 {a2a}/broker.py --selftest")
         print(f"  5. 装钩子（pre-commit 与 commit-msg，共用目录只装一次）：bash {a2a}/guard.sh install-hook")
         print(f"  6. 普查归属覆盖：bash {a2a}/guard.sh map；体检归属表歧义：bash {a2a}/guard.sh lint")
-        print(f"  7. 开工：仲裁窗口起 broker `python3 {a2a}/broker.py`；每个车道窗口第一句「你的职责是 <车道号>」。")
+        print(f"  7. 开工：仲裁窗口起 broker `python3 {a2a}/broker.py`；每个车道新窗口第一句只发 `<车道号>`。")
+        print(f"     `<车道号> 开工` 等简短写法也可；客户端支持时，会话标题自动设为车道号。")
         if not (self.root / "CLAUDE.md").exists():
             print(f"  提示：Claude Code 读的是 CLAUDE.md，可以 `ln -s AGENTS.md CLAUDE.md` 共用一份。")
         print(f"  提交这次接入（只带接入的路径）：")

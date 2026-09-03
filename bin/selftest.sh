@@ -431,6 +431,8 @@ EOF
     check "HEAD 尚无归属表时不回落工作区" 1 "!属于 G" "$code" "$out"
 
     grant_cases
+    hooks_path_cases "$scratch"
+    roster_cases "$scratch"
 
     # 普查：初始提交里埋了一个表外源文件，必须被报出来
     fresh
@@ -514,6 +516,75 @@ MD
 install_fixture_hooks() {
     bash "$GUARD" install-hook >/dev/null
     rm -f "$(git rev-parse --git-dir)/hooks/pre-commit"
+}
+
+# —— core.hooksPath：门禁必须装在 git 真正执行钩子的目录里 ——
+# 设了 core.hooksPath（husky、公司统一钩子、全局 ~/.gitconfig）之后 git 只看那个目录，
+# .git/hooks/ 里的文件一个都不跑。install-hook 曾经写死 .git/hooks：装完显示成功、门禁从未生效，
+# 和 macOS 上 readlink -f 那次是同一形状的静默失效。
+hooks_path_cases() {
+    local scratch="$1" out code gitdir root gcfg
+    gitdir="$(git rev-parse --git-dir)"
+    root="$(git rev-parse --show-toplevel)"
+    # 全局作用域用 GIT_CONFIG_GLOBAL 指到 scratch 里的文件来模拟：真的 ~/.gitconfig 一个字不碰。
+    gcfg="$scratch/gitconfig"
+
+    # 判据是作用域不是目录位置。四种组合：
+    # global + 绝对路径 → 本机所有仓库共用那个目录 → 拒绝
+    fresh
+    rm -f "$gitdir/hooks/pre-commit" "$gitdir/hooks/commit-msg"
+    mkdir -p "$scratch/globalhooks"
+    : > "$gcfg"
+    GIT_CONFIG_GLOBAL="$gcfg" git config --global core.hooksPath "$scratch/globalhooks"
+    out="$(GIT_CONFIG_GLOBAL="$gcfg" bash "$GUARD" install-hook 2>&1)" && code=0 || code=$?
+    check "hooksPath：global 级绝对路径时 install-hook 拒绝" 1 "永远不会跑" "$code" "$out"
+    check "hooksPath：拒绝时说出作用域" 1 "是 global 级设置" "$code" "$out"
+    check "hooksPath：拒绝时给出两条出路" 1 "二选一" "$code" "$out"
+    check "hooksPath：出路 1 的命令带 -C 仓库根与绝对 git-dir" 1 "git -C \"$root\" config core.hooksPath \"$(git rev-parse --absolute-git-dir)/hooks\"" "$code" "$out"
+    check "hooksPath：出路 2 的钩子片段写成 if 而不是 &&" 1 "if [ -f" "$code" "$out"
+    if [ -f "$gitdir/hooks/pre-commit" ] || [ -f "$scratch/globalhooks/pre-commit" ]; then
+        echo "  失败 拒绝之后不该在任何一边留下钩子文件"; failures=$((failures + 1))
+    else
+        echo "  OK   hooksPath：拒绝之后两边都没有写钩子"
+    fi
+
+    # global + 相对路径 → git 按每个仓库各自解析，目录只属于本仓库 → 装进去，且真提交被它拦
+    GIT_CONFIG_GLOBAL="$gcfg" git config --global core.hooksPath .husky
+    out="$(GIT_CONFIG_GLOBAL="$gcfg" bash "$GUARD" install-hook 2>&1)" && code=0 || code=$?
+    check "hooksPath：global 级相对路径时装进本仓库对应的目录" 0 "已安装 $root/.husky/pre-commit" "$code" "$out"
+    check "hooksPath：说明相对路径按仓库各自解析" 0 "按仓库各自解析" "$code" "$out"
+    printf '越界\n' >> docs/README.md
+    out="$(GIT_CONFIG_GLOBAL="$gcfg" PARALLEL_LANE=I-CORE git commit -q -m "越界" -- docs/README.md 2>&1)" && code=0 || code=$?
+    check "hooksPath：global 相对路径下装的闸在真提交时生效" 1 "属于 G" "$code" "$out"
+    git checkout -q -- docs/README.md
+    rm -rf .husky
+    rm -f "$gcfg"
+
+    # local + 绝对路径（仓库外）→ 这个仓库自己的决定，只影响它 → 装进去（此前按「在仓库外」被误拒）
+    rm -f "$gitdir/hooks/pre-commit" "$gitdir/hooks/commit-msg"
+    mkdir -p "$scratch/localhooks"
+    git config core.hooksPath "$scratch/localhooks"
+    out="$(bash "$GUARD" install-hook 2>&1)" && code=0 || code=$?
+    check "hooksPath：local 级绝对路径（仓库外）照样装进去" 0 "已安装 $scratch/localhooks/pre-commit" "$code" "$out"
+    check "hooksPath：说出是 local 级" 0 "（local，" "$code" "$out"
+    printf '越界\n' >> docs/README.md
+    out="$(PARALLEL_LANE=I-CORE git commit -q -m "越界" -- docs/README.md 2>&1)" && code=0 || code=$?
+    check "hooksPath：local 仓库外目录里装的闸在真提交时生效" 1 "属于 G" "$code" "$out"
+    git checkout -q -- docs/README.md
+    rm -rf "$scratch/localhooks"
+
+    # local + 相对路径（.husky 那种）→ 装进去
+    git config core.hooksPath .husky
+    out="$(bash "$GUARD" install-hook 2>&1)" && code=0 || code=$?
+    check "hooksPath：local 级相对路径时装进该目录" 0 "已安装 $root/.husky/pre-commit" "$code" "$out"
+    printf '越界\n' >> docs/README.md
+    out="$(PARALLEL_LANE=I-CORE git commit -q -m "越界" -- docs/README.md 2>&1)" && code=0 || code=$?
+    check "hooksPath：local 相对路径下装的闸在真提交时生效" 1 "属于 G" "$code" "$out"
+    git checkout -q -- docs/README.md
+
+    git config --unset core.hooksPath
+    rm -rf .husky
+    install_fixture_hooks
 }
 
 # —— §3.1 临时归属：授权只有提交进 HEAD 才生效，用一次就自动收回 ——
@@ -711,6 +782,182 @@ PY
     fresh
 }
 
+# —— 点名：应到 vs 实到 ——
+# 这里**不起 broker**（broker 自己的行为由 broker.py --selftest 覆盖），验的是点名在
+# 「实到名单拿不到」这一侧的行为：花名册怎么来、退出码怎么给、以及绝不假绿。
+# 「broker 在线」那一侧靠退出码语义的对称性保证：连不上是 3，连得上才可能是 0 或 1。
+roster_cases() {
+    local scratch="$1" out code
+    fresh
+
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "点名：broker 连不上时退出码 3" 3 "broker 不可用" "$code" "$out"
+    # 花名册来自归属表，形状定义与闸共用 pa_config.ownership_rows。夹具 §5 令牌表的首列
+    # 也是反引号包着的，它要是被当成车道，这里就会是 6。
+    check "点名：令牌表首列不被当成车道" 3 "应到 5" "$code" "$out"
+    # 最重要的一条：连不上时绝不能说「全员在岗」。一个永远报绿的检查比没有更糟，
+    # 而这里报绿的代价是「没起来的窗口一直没人发现」。
+    check "点名：broker 连不上时不报全员在岗" 3 "!全员在岗" "$code" "$out"
+    check "点名：明说实到名单不可知" 3 "实到不可知" "$code" "$out"
+
+    # 花名册是「归属表 ∪ 职责书」，两边不一致本身就是要报的异常。
+    check "点名：归属表有行没职责书会被报出" 3 "职责/I-CORE.md" "$code" "$out"
+    mkdir -p dev/parallel/职责
+    : > "dev/parallel/职责/I-CORE.md"
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "点名：补上职责书后不再报它" 3 "!职责/I-CORE.md" "$code" "$out"
+    : > "dev/parallel/职责/I-GHOST.md"
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "点名：有职责书没归属行会被报出" 3 "I-GHOST" "$code" "$out"
+    check "点名：说清它提交会被闸拦" 3 "会被闸拦" "$code" "$out"
+    # 职责目录里的总表与模板不是车道号，不能进花名册
+    : > "dev/parallel/职责/总表.md"
+    : > "dev/parallel/职责/_模板.md"
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "点名：总表与模板不被当成车道" 3 "应到 6" "$code" "$out"
+
+    # 应到名单必须和门禁读同一份归属表（HEAD）。曾经点名读工作区：仲裁车道加了行没提交，
+    # 新车道被点成「没起来」，而真正的问题——表没提交、它提交什么都会被拦——没人说。
+    # a2a brief 同一个洞：它告诉车道「能改」，门禁却拦——双重真相。
+    printf '| `I-NEW` 新车道 | `Src/Code/New/**` |\n' >> dev/parallel/协作规则.md
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "点名：工作区新加的归属行未提交时不进应到名单" 3 "应到 6" "$code" "$out"
+    check "点名：说出归属表有未提交改动" 3 "表未提交" "$code" "$out"
+    out="$(PARALLEL_LANE=I-NEW bash "$HERE/a2a" brief 2>&1)" && code=0 || code=$?
+    check "brief：归属行未提交时不说「能改」" 0 "HEAD 里的归属表没有 I-NEW" "$code" "$out"
+    check "brief：归属行未提交时不把工作区的行当成归属" 0 "!能改  \`Src/Code/New/**\`" "$code" "$out"
+    check "brief：提示归属表有未提交改动" 0 "有未提交改动" "$code" "$out"
+    git add dev/parallel/协作规则.md && git commit -q -m "加 I-NEW"
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "点名：归属行提交后进入应到名单" 3 "应到 7" "$code" "$out"
+    check "点名：提交后不再报表未提交" 3 "!表未提交" "$code" "$out"
+    out="$(PARALLEL_LANE=I-NEW bash "$HERE/a2a" brief 2>&1)" && code=0 || code=$?
+    check "brief：归属行提交后说能改" 0 "能改  \`Src/Code/New/**\`" "$code" "$out"
+    check "brief：提交后不再提示未提交" 0 "!有未提交改动" "$code" "$out"
+
+    # 只把归属表改成读 HEAD 不够：rulesFile 指向哪、laneIdPattern 认谁、arbiterLane 是谁都由
+    # parallel.json 决定。工作区改了这几个权限字段没提交，brief / roster 必须仍按 HEAD。
+    python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("dev/parallel/parallel.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+d["arbiterLane"] = "I-NEW"                 # 车道把自己改成仲裁
+d["laneIdPattern"] = r"^(G|I-NEW)$"       # 让应到名单只剩两个
+d["rulesFile"] = "车道/I-NEW.md"           # 把归属表指向自己能写的文件
+d.setdefault("broker", {})["port"] = 18999   # 运行参数：这个应该照工作区
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "点名：工作区改 laneIdPattern / rulesFile 未提交时应到名单仍按 HEAD" 3 "应到 7" "$code" "$out"
+    check "点名：工作区改 arbiterLane 未提交时仲裁车道仍是 HEAD 里的" 3 "G 自己处理" "$code" "$out"
+    check "点名：说出配置的哪些权限字段未提交" 3 "权限字段 rulesFile、arbiterLane、laneIdPattern 有未提交改动" "$code" "$out"
+    check "点名：运行参数（端口）照工作区" 3 ":18999" "$code" "$out"
+    out="$(PARALLEL_LANE=I-NEW bash "$HERE/a2a" brief 2>&1)" && code=0 || code=$?
+    check "brief：工作区改 arbiterLane 未提交时仍指向 HEAD 里的仲裁车道" 0 "发消息给 G 申请" "$code" "$out"
+    check "brief：工作区改 rulesFile 未提交时仍按 HEAD 的归属表" 0 "能改  \`Src/Code/New/**\`" "$code" "$out"
+    check "brief：提示配置权限字段未提交" 0 "权限字段" "$code" "$out"
+    git checkout -q -- dev/parallel/parallel.json
+
+    # 只比较工作区文本会漏两种情况：工作区把表删了；改动只 git add 了还没提交。
+    rm dev/parallel/协作规则.md
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "点名：工作区删掉归属表时仍按 HEAD 点名" 3 "应到 7" "$code" "$out"
+    check "点名：说出工作区里已删除" 3 "工作区里已删除" "$code" "$out"
+    out="$(PARALLEL_LANE=I-NEW bash "$HERE/a2a" brief 2>&1)" && code=0 || code=$?
+    check "brief：工作区删掉归属表时仍按 HEAD 说能改" 0 "能改  \`Src/Code/New/**\`" "$code" "$out"
+    check "brief：提示归属表在工作区已删除" 0 "工作区里已删除" "$code" "$out"
+    git checkout -q -- dev/parallel/协作规则.md
+    printf '| `I-STAGED` | `Src/Code/Staged/**` |\n' >> dev/parallel/协作规则.md
+    git add dev/parallel/协作规则.md
+    git show HEAD:dev/parallel/协作规则.md > dev/parallel/协作规则.md
+    # 现在：暂存区有 I-STAGED 行，工作区与 HEAD 一致（checkout -- 会从暂存区还原，所以用 git show）
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "点名：只暂存未提交的归属行不进应到名单" 3 "应到 7" "$code" "$out"
+    check "点名：说出暂存区有未提交改动" 3 "暂存区有未提交改动" "$code" "$out"
+    git reset -q -- dev/parallel/协作规则.md
+    git checkout -q -- dev/parallel/协作规则.md
+
+    # --write 写文件而不是打断回合：文件是仲裁车道「汇报但不结束回合」的唯一去处
+    fresh
+    bash "$GUARD" roster --write >/dev/null 2>&1 || true
+    [ -f "dev/parallel/broker-state/点名.md" ] \
+        && echo "  OK   点名 --write 默认写进 stateDir" \
+        || { echo "  失败 点名 --write 没写出文件"; failures=$((failures + 1)); }
+    grep -q "实到不可知" "dev/parallel/broker-state/点名.md" 2>/dev/null \
+        && echo "  OK   写出的文件带着同一份判定" \
+        || { echo "  失败 写出的文件内容不对"; failures=$((failures + 1)); }
+
+    out="$(bash "$GUARD" roster --idle 0 2>&1)" && code=0 || code=$?
+    check "点名：--idle 非正整数被拒" 2 "正整数" "$code" "$out"
+    out="$(bash "$GUARD" roster --watch 0 2>&1)" && code=0 || code=$?
+    check "点名：--watch 非正整数被拒" 2 "正整数" "$code" "$out"
+
+    # —— status：给人用的入口。与 roster 必须是同一份判定，不能各判各的 ——
+    fresh
+    out="$(bash "$HERE/status" 2>&1)" && code=0 || code=$?
+    check "status：与 roster 同一份判定、同一套退出码" 3 "实到不可知" "$code" "$out"
+    check "status：连不上时说清 broker 由谁起" 3 "的窗口起" "$code" "$out"
+    # 人多半不在仓库里。-C 不生效的话 pa_config 会从 cwd 找仓库根，找到的是别人的仓库
+    # （或者干脆不是仓库），那时点名的结论与这个仓库无关却看不出来。
+    out="$(cd / && bash "$HERE/status" -C "$tmp" 2>&1)" && code=0 || code=$?
+    check "status：-C 能在仓库外指明仓库" 3 "实到不可知" "$code" "$out"
+    # 站错目录是人最容易犯的错。套 DEFAULTS 往下走的话会点出「应到 0 · 实到不可知」，
+    # 看起来像「这个项目没有车道」而不是「你站错地方了」。
+    out="$(cd "$scratch/unconfigured" && bash "$HERE/status" 2>&1)" && code=0 || code=$?
+    check "status：站在没接入的仓库里时说清楚而不是报应到 0" 2 "不是接入过 ParallelA2A 的仓库" "$code" "$out"
+    out="$(bash "$HERE/status" -C "$scratch/不存在的目录" 2>&1)" && code=0 || code=$?
+    check "status：-C 指向不存在的目录时报清楚" 2 "进不去" "$code" "$out"
+    out="$(bash "$HERE/status" --help 2>&1)" && code=0 || code=$?
+    check "status：--help 只打注释头，不漏出 set -uo" 0 "!set -uo" "$code" "$out"
+    check "status：--help 讲清和点名.md 的区别" 0 "现问现答" "$code" "$out"
+
+    # 同机另一个项目的 broker 占着这个端口。它会照常回一份 /status，拿它的车道表点名
+    # 得出的是「全体没起来」——比连不上更难看出错在哪，所以必须按项目名认出来并说明白。
+    # 用一个只回 /status 的桩，不起真 broker：验的是点名的判断，不是 broker 的行为。
+    fresh
+    local stub_port stub_pid
+    python3 - "$scratch/stub.port" <<'PY' &
+import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"project": "别人的项目", "lanes": {}, "tokens": {}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+    stub_pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -s "$scratch/stub.port" ] && break
+        sleep 0.3
+    done
+    stub_port="$(cat "$scratch/stub.port" 2>/dev/null || echo 0)"
+    if [ "$stub_port" != 0 ]; then
+        python3 - "$stub_port" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path("dev/parallel/parallel.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+d.setdefault("broker", {})["port"] = int(sys.argv[1])
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+        out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+        check "点名：端口上是别的项目的 broker 时认出来" 3 "另一个项目的 broker" "$code" "$out"
+        check "点名：撞端口时不把别人的空车道表当成全体没起来" 3 "!没起来" "$code" "$out"
+    else
+        echo "  失败 点名：撞端口用例的桩没起来"
+        failures=$((failures + 1))
+    fi
+    kill "$stub_pid" 2>/dev/null || true
+    wait "$stub_pid" 2>/dev/null || true
+    fresh
+}
+
 # —— 接入器：装到自定义车道目录后配置必须还能被发现，渲染出的 parallel.json 必须是合法 JSON ——
 # init.py 刻意不进 TOOL_FILES，所以 copy 模式的目标仓库里没有它，那种情况下跳过。
 installer_cases() {
@@ -723,6 +970,10 @@ installer_cases() {
     mkdir -p "$repo"
     (cd "$repo" && git init -q && git config user.email selftest@parallel-a2a && git config user.name selftest)
     python3 "$HERE/init.py" "$repo" --project Demo --lane-dir coord >/dev/null 2>&1
+
+    check "接入产物支持裸车道号启动" 0 "第一条消息只有一个已登记的车道号" 0 "$(cat "$repo/AGENTS.md")"
+    check "接入产物要求会话标题使用车道号" 0 "会话标题精确设为车道号" 0 "$(cat "$repo/.cursor/rules/parallel-lane-bootstrap.mdc")"
+    check "协作规则保留标题能力不可用时的降级" 0 "能力不可用或失败就静默跳过" 0 "$(cat "$repo/coord/协作规则.md")"
 
     out="$(cd "$repo" && python3 -c "
 import sys
@@ -748,6 +999,14 @@ print('rules=%s' % c.rules_file.is_file())
     [ -f "$repo/coord/bin/init.py" ] \
         && { echo "  失败 init.py 不该被拷进目标仓库"; failures=$((failures + 1)); } \
         || echo "  OK   init.py 没被拷进目标仓库"
+
+    # 给人用的入口必须真的进了目标仓库，而且拷过去还是可执行的（shutil.copy2 保模式，
+    # 但只有源文件本身有执行位才行——`status` 少了它，用户按文档敲就是 Permission denied）
+    [ -x "$repo/coord/bin/status" ] \
+        && echo "  OK   status 被拷进目标仓库且可执行" \
+        || { echo "  失败 status 没进目标仓库或不可执行"; failures=$((failures + 1)); }
+    out="$(cd "$repo" && bash coord/bin/status 2>&1)" && code=0 || code=$?
+    check "status 在自定义 laneDir 的仓库里也能跑" 3 "实到不可知" "$code" "$out"
 
     mkdir -p "$quoted"
     (cd "$quoted" && git init -q)

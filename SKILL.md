@@ -1,6 +1,6 @@
 ---
 name: parallel-a2a
-description: 多个 AI 窗口共用同一个仓库、同一个分支并行开发的协作机制。用于（1）把机制接入一个新项目；（2）用户说「你的职责是 <车道号>」时以车道身份工作；（3）用户 @ 待命循环文件时进入半常驻等待。
+description: 多个 AI 窗口共用同一个仓库、同一个分支并行开发的协作机制。用于（1）把机制接入一个新项目；（2）用户用车道号、简短启动语或「你的职责是 <车道号>」分派车道时以该身份工作；（3）用户 @ 待命循环文件时进入半常驻等待。
 ---
 
 # ParallelA2A 技能
@@ -24,13 +24,21 @@ description: 多个 AI 窗口共用同一个仓库、同一个分支并行开发
    - 若代码集中在某前缀下，写 `parallel.json` 的 `ownership.codePrefix` 与 `ownership.topLevel`；
    - 填 §5 令牌表、§9 波次表；
    - 每个车道写 `dev/parallel/职责/<车道号>.md`，登记进 `职责/总表.md`。
-4. 跑 `bash dev/parallel/bin/guard.sh selftest`、`python3 dev/parallel/bin/broker.py --selftest`、`bash dev/parallel/bin/guard.sh map`（普查有没有源文件掉在表外）、`bash dev/parallel/bin/guard.sh lint`（归属表有没有歧义）。
+4. 跑 `bash dev/parallel/bin/guard.sh selftest`、`python3 dev/parallel/bin/broker.py --selftest`、`bash dev/parallel/bin/guard.sh map`（普查有没有源文件掉在表外）、`bash dev/parallel/bin/guard.sh lint`（归属表有没有歧义）、`bash dev/parallel/bin/guard.sh roster`（点名：此刻应该「全员没起来」，同时暴露归属表与职责书不齐的地方）。
 5. 装钩子 `bash dev/parallel/bin/guard.sh install-hook`。
 6. 用显式路径提交接入产物（接入器最后一行打印了命令）。
 
-## 场景 B：用户说「你的职责是 `<车道号>`」
+## 场景 B：用户用车道号启动窗口
 
-这是车道分派。**不要反问，不要在这里读本文件的其余部分**——立刻打开目标仓库的 `dev/parallel/协作规则.md`（车道目录以该仓库 `parallel.json` 的 `laneDir` 为准），按其 §0 六步自举。核心纪律三句话：
+以下都算车道分派：
+
+- 新窗口第一条消息只有一个已登记车道号（目标仓库 `<laneDir>/职责/<车道号>.md` 存在），例如 `I-CORE`；
+- 只含一个已登记车道号的简短启动语，例如 `I-CORE 开工`、`我是 I-CORE`；
+- 完整写法 `你的职责是 I-CORE`。
+
+只有能唯一确定一个已登记车道号时才自动启动；同时出现多个车道号，或普通任务描述中只是顺带提到车道号，不按分派处理。上述启动写法的协议语义同时包含「把当前会话标题改为车道号」，因此也是用户的显式重命名请求。识别后，若当前客户端提供修改会话标题的能力，先把**会话标题精确设为车道号**；能力不可用或失败就静默跳过。不要把 shell 终端标题当成会话标题，也不要因此阻塞或反问。
+
+**不要反问，不要在这里读本文件的其余部分**——立刻打开目标仓库的 `dev/parallel/协作规则.md`（车道目录以该仓库 `parallel.json` 的 `laneDir` 为准），按其 §0 六步自举。核心纪律三句话：
 
 - 只写归属表分给你那一行的路径，范围外一个字节都不许改。
 - 跨车道的事走文件（`<laneDir>/消息/`）或 broker（`a2a send`），投完即走，绝不阻塞等待别人。
@@ -54,5 +62,7 @@ broker 客户端：`export PARALLEL_LANE=<车道号>`，`alias a2a="$(git rev-pa
 4. **构建无需隔离**——共用工作目录意味着共用构建产物。没有产物隔离的测试脚本时，测试只能归仲裁车道统一跑。
 
 还要清楚它**不解决**什么：闸在提交那一刻判定，而覆盖发生在写文件那一刻——两个窗口同时编辑一个文件，工作区里就已经覆盖了，闸只能拦住「不能提交」。同理它没有合并与评审门禁，提交即上主分支，质量靠归属、校验命令和仲裁车道的集成测试。
+
+用户要的是**每个窗口一个 worktree、各改各的分支、最后再合**（比如说了「不要动我这个目录」「各开一个 worktree」）→ 不用这套，用 `agentchat/`（其 SKILL.md 场景 D）：任务加 `--worktree` 就独占目录，路径落在人的主工作树里会被拒。本套机制的归属表和闸解的是共用目录没有 git 冲突兜底的问题，在 worktree 模式下没有用处。
 
 工具全部无第三方依赖：python3 + bash + curl + git。

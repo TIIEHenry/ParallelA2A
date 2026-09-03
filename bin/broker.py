@@ -76,6 +76,8 @@ class Broker:
         self.journal_file = self.state_dir / "journal.jsonl"
         self.journal_max_bytes: int = int(b.get("journalMaxBytes") or 20 * 1024 * 1024)
         self.mail_max_per_lane: int = int(b.get("mailMaxPerLane") or 200)
+        self.settle_seconds: float = max(0.0, float(b.get("settleSeconds") or 0))
+        self.events_keep: int = max(1, int(b.get("eventsKeep") or 500))
 
         # 时长类判断（租约、认领、心跳 idle）用「稳定时钟」：monotonic 加一个启动时定下的偏移，
         # 数值像 epoch（能落盘、能跨重启比较），但进程活着期间 NTP 校时 / 休眠恢复的墙钟跳变
@@ -105,6 +107,13 @@ class Broker:
         self.waitq: dict[str, list[str]] = {t: [] for t in self.tokens_known}
         self.mailboxes: dict[str, list[dict]] = {}
         self.lanes: dict[str, dict] = {}
+        # 房间事件流：令牌被谁拿走/放掉/到期/强拆、哪个车道换了状态。随 poll 一起回给每个车道，
+        # 让它不必记得另外去查 tokens / lanes——agent 只会照着上一条命令的输出行动。
+        self.events: list[dict] = []
+        self.event_seq: int = 0
+        # 每个车道的 poll 状态（事件游标、连续空轮数）。单独放，不进 self.lanes：
+        # lanes 里「有没有这个车道」是点名判断「窗口起来没起来」的依据，只 poll 过的不算报到。
+        self.pollstate: dict[str, dict] = {}
         self._load()
 
     def _now(self) -> float:
@@ -138,11 +147,21 @@ class Broker:
                           for k, v in boxes.items() if isinstance(v, list)} if isinstance(boxes, dict) else {}
         lanes = saved.get("lanes")
         self.lanes = {k: v for k, v in lanes.items() if isinstance(v, dict)} if isinstance(lanes, dict) else {}
+        events = saved.get("events")
+        self.events = [e for e in events if isinstance(e, dict) and isinstance(e.get("seq"), int)] \
+            if isinstance(events, list) else []
+        ps = saved.get("pollState")
+        self.pollstate = {k: v for k, v in ps.items() if isinstance(v, dict)} if isinstance(ps, dict) else {}
+        try:
+            self.event_seq = max(int(saved.get("eventSeq") or 0), max((e["seq"] for e in self.events), default=0))
+        except (TypeError, ValueError):
+            self.event_seq = max((e["seq"] for e in self.events), default=0)
 
     def _persist(self) -> None:
         """调用方必须持有 self.cv。等待队列是进程内状态，不落盘。"""
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        payload = {"tokens": self.tokens, "mailboxes": self.mailboxes, "lanes": self.lanes}
+        payload = {"tokens": self.tokens, "mailboxes": self.mailboxes, "lanes": self.lanes,
+                   "events": self.events, "eventSeq": self.event_seq, "pollState": self.pollstate}
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.state_file)
@@ -166,6 +185,30 @@ class Broker:
         with self.journal_file.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
 
+    def _event(self, kind: str, by: str | None, text: str, **extra) -> None:
+        """记一条给别的车道看的房间事件。调用方持有 self.cv 并负责 _persist。
+
+        和 journal 的区别：journal 是事后排查的全量流水（含 claimed / acked / renewed 这种噪音），
+        事件流只留「别人需要知道」的那几种，随下一次 poll 送到每个车道眼前。
+        """
+        self.event_seq += 1
+        self.events.append({"seq": self.event_seq, "at": now_iso(), "kind": kind, "by": by, "text": text, **extra})
+        if len(self.events) > self.events_keep:
+            del self.events[: len(self.events) - self.events_keep]
+
+    def _events_for(self, lane: str, rec: dict) -> list[dict]:
+        """这个车道上次 poll 以来、别人做的事。自己做的事自己知道，不重复送。"""
+        cursor = int(rec.get("eventCursor") or 0)
+        return [e for e in self.events if e["seq"] > cursor and e.get("by") != lane]
+
+    def _touch_progress(self, lane: str) -> None:
+        """车道做了一件有产出的事（发信、拿到/放掉令牌、换状态）：空轮计数归零。调用方持有 self.cv。"""
+        if lane:
+            self.pollstate.setdefault(lane, {})["emptyPolls"] = 0
+
+    def empty_polls(self, lane: str) -> int:
+        return int((self.pollstate.get(lane) or {}).get("emptyPolls") or 0)
+
     # ---------- 令牌 ----------
 
     def _expire_stale(self) -> None:
@@ -175,9 +218,11 @@ class Broker:
         for name, held in list(self.tokens.items()):
             if held.get("expiresAt", 0) <= now:
                 self._journal("token.expired", {"token": name, "holder": held.get("holder")})
+                self._event("token.expired", None, f"「{name}」租约到期，从 {held.get('holder')} 手里回收", token=name)
                 del self.tokens[name]
                 expired = True
         if expired:
+            self._persist()
             self.cv.notify_all()
 
     def _queue_lanes(self, token: str) -> list[str]:
@@ -224,6 +269,9 @@ class Broker:
                             "expiresIso": _iso(expires_epoch),
                         }
                         queue.pop(0)
+                        self._event("token.granted", lane, f"{lane} 拿到「{token}」" + (f"：{reason}" if reason else ""),
+                                    token=token)
+                        self._touch_progress(lane)
                         self._persist()
                         self._journal("token.granted", {"token": token, "lane": lane, "reason": reason})
                         self.cv.notify_all()
@@ -281,6 +329,10 @@ class Broker:
             if held["holder"] != lane:
                 return REJECTED, {"token": token, "holder": held["holder"], "error": "只有持有者能释放"}
             del self.tokens[token]
+            nxt = (self._queue_lanes(token) or [None])[0]
+            self._event("token.released", lane, f"{lane} 放掉「{token}」" + (f"，队首是 {nxt}" if nxt else "，现在空闲"),
+                        token=token)
+            self._touch_progress(lane)
             self._persist()
             self._journal("token.released", {"token": token, "lane": lane})
             self.cv.notify_all()
@@ -303,6 +355,8 @@ class Broker:
             return FAILED, {"error": f"未知令牌 {token}", "known": list(self.tokens_known)}
         with self.cv:
             held = self.tokens.pop(token, None)
+            self._event("token.broken", lane,
+                        f"{lane} 强拆了「{token}」" + (f"（原持有者 {held['holder']}）" if held else "（本就空闲）"), token=token)
             self._persist()
             self._journal("token.broken", {"token": token, "by": lane, "was": held})
             self.cv.notify_all()
@@ -352,6 +406,7 @@ class Broker:
             # 超过上限丢最旧的，journal 留一行；正在被读（已认领未 ack）的也一样丢——它没人 ack。
             while len(box) > self.mail_max_per_lane:
                 dropped.append(box.pop(0))
+            self._touch_progress(sender)
             self._persist()
             # journal 不记 body：正文留在 state 里够用，journal 是流水不是归档。
             self._journal("mail.sent", {k: v for k, v in item.items() if k != "body"} | {"bodyChars": len(body or "")})
@@ -392,42 +447,90 @@ class Broker:
         pending = [it["claimedAt"] + self.ack_seconds - now for it in box if it.get("claimedAt") is not None]
         return max(min(pending), 0.01) if pending else None
 
-    def mail_poll(self, lane: str, wait_s: float) -> tuple[str, dict]:
+    def mail_poll(self, lane: str, wait_s: float, settle_s: float | None = None,
+                  from_lanes: list[str] | None = None) -> tuple[str, dict]:
+        """认领信箱里可见的消息。三个借自 agentchat 的形状：
+
+        - 攒批：收到第一封后不立刻返回，再等 settle 秒没有新信才交出（只在 wait_s > 0 时）。
+          几个车道的回合是错开的，A 的信到了立刻醒、B 的信 3 秒后才到，agent 就白烧一整轮。
+        - 定向等待：fromLanes 给定时，等到这些车道都来过信才算满足；到 deadline 仍没到齐就照常
+          返回手里有的，并在 missing 里说差谁。有界 + 自报缺谁，「等某封回信」就不再是死锁的形状。
+        - 事件随行：不论有没有信，都带上这个车道上次 poll 以来别人做的事（令牌变更、状态变更）。
+          事件本身不叫醒等待者——为了「有人放了令牌」烧一轮不值；它们搭消息或超时的车。
+        """
         if not lane:
             return FAILED, {"error": "缺少车道号 lane"}
-        deadline = time.monotonic() + min(wait_s, self.max_wait)
+        wait_s = min(wait_s, self.max_wait)
+        settle = (self.settle_seconds if settle_s is None else max(0.0, settle_s)) if wait_s > 0 else 0.0
+        wanted = {s for s in (from_lanes or []) if s}
+        started = time.monotonic()
+        deadline = started + wait_s
+        first_seen: float | None = None
+        last_growth: float | None = None
+        seen_count = 0
         with self.cv:
+            rec = self.pollstate.setdefault(lane, {})
             while True:
                 now = self._now()
+                mono = time.monotonic()
                 box = self.mailboxes.get(lane) or []
                 visible = [it for it in box if self._claim_visible(it, now)]
-                if visible:
-                    redelivered = 0
-                    for it in visible:
-                        if it.get("claimedAt") is not None:
-                            redelivered += 1
-                        it["claimedAt"] = now
-                        it["claimId"] = str(uuid.uuid4())
-                        it["attempts"] = int(it.get("attempts") or 0) + 1
-                    self._persist()
-                    self._journal("mail.claimed", {"lane": lane, "count": len(visible),
-                                                   "redelivered": redelivered,
-                                                   "messageIds": [it["messageId"] for it in visible]})
-                    out = [self._public(it, with_claim=True) for it in visible]
-                    return DONE, {
-                        "messages": out, "count": len(out), "redelivered": redelivered,
-                        "ackWithinSeconds": int(self.ack_seconds),
-                        "advice": "读完后用每条的 claimId ack。a2a poll 默认打印后自动 ack；用了 --no-ack 就要自己 a2a ack。"
-                                  "不 ack 的消息会在 ackWithinSeconds 后重投。",
-                    }
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return DONE, {"messages": [], "count": 0, "redelivered": 0}
+                if len(visible) != seen_count:
+                    seen_count, last_growth = len(visible), mono
+                    first_seen = first_seen if first_seen is not None else mono
+                senders = {it.get("from") for it in visible}
+                satisfied = (wanted <= senders) if wanted else bool(visible)
+                settled = settle <= 0 or (last_growth is not None and mono - last_growth >= settle)
+                remaining = deadline - mono
+                if (satisfied and settled) or remaining <= 0:
+                    break
                 wake = remaining
+                if visible and settle > 0:
+                    wake = min(wake, max(settle - (mono - last_growth), 0.01))
                 expiry = self._next_claim_expiry(box, now)
                 if expiry is not None:
                     wake = min(wake, expiry)
                 self.cv.wait(wake)
+
+            events = self._events_for(lane, rec)
+            if self.events:
+                rec["eventCursor"] = self.events[-1]["seq"]
+            out: dict = {"messages": [], "count": 0, "redelivered": 0, "events": events}
+            if visible:
+                redelivered = 0
+                for it in visible:
+                    if it.get("claimedAt") is not None:
+                        redelivered += 1
+                    it["claimedAt"] = now
+                    it["claimId"] = str(uuid.uuid4())
+                    it["attempts"] = int(it.get("attempts") or 0) + 1
+                rec["emptyPolls"] = 0
+                self._journal("mail.claimed", {"lane": lane, "count": len(visible),
+                                               "redelivered": redelivered,
+                                               "messageIds": [it["messageId"] for it in visible]})
+                out.update({
+                    "messages": [self._public(it, with_claim=True) for it in visible],
+                    "count": len(visible), "redelivered": redelivered,
+                    "ackWithinSeconds": int(self.ack_seconds),
+                    "advice": "读完后用每条的 claimId ack。a2a poll 默认打印后自动 ack；用了 --no-ack 就要自己 a2a ack。"
+                              "不 ack 的消息会在 ackWithinSeconds 后重投。",
+                })
+                if first_seen is not None and settle > 0 and len(visible) > 1:
+                    out["settledSeconds"] = int(mono - first_seen)
+            elif wait_s > 0:
+                # 只数真正等过的空轮：waitSeconds=0 的探一下不算。这是「连续两轮零产出不合法」
+                # 那条纪律的机械版——数字放在这里，agent 和仲裁车道都看得见，不必各自在心里数。
+                rec["emptyPolls"] = int(rec.get("emptyPolls") or 0) + 1
+            out["emptyPolls"] = int(rec.get("emptyPolls") or 0)
+            if wanted:
+                missing = sorted(wanted - senders)
+                out["waitedFor"] = sorted(wanted)
+                out["missing"] = missing
+                if missing:
+                    out["advice"] = (f"还没收到 {'、'.join(missing)} 的信。不要为了等它们停工：先去做下一件不依赖它们的事，"
+                                     "或再等一轮。" + (out.get("advice") or ""))
+            self._persist()
+            return DONE, out
 
     def mail_ack(self, lane: str, claim_ids: list[str]) -> tuple[str, dict]:
         """确认收到：按 claimId 从信箱删掉。幂等——重复 ack、ack 一个已不存在或已过期换代的
@@ -479,6 +582,13 @@ class Broker:
         if not lane:
             return FAILED, {"error": "缺少车道号 lane"}
         with self.cv:
+            prev = self.lanes.get(lane) or {}
+            if prev.get("state") != state:
+                # 只记状态变化，不记每 90 秒一次的心跳：事件流是给别人看的，心跳是噪音
+                self._event("lane.state", lane, f"{lane} 状态 {prev.get('state') or '（新）'} → {state}"
+                            + (f"：{note}" if note else ""), lane_id=lane, state=state)
+            if prev.get("state") != state or (note and prev.get("note") != note):
+                self._touch_progress(lane)
             self.lanes[lane] = {
                 "state": state,
                 "note": note,
@@ -543,6 +653,8 @@ class Broker:
                     # 会合前先看这个：对方睡着了就别做阻塞等待，直接投信箱走人
                     "likelyAwake": idle < self.awake_seconds,
                     "pendingMessages": len(self.mailboxes.get(lane) or []),
+                    # 连续多少轮 poll 空手而归、期间也没发信/换状态/动令牌。给仲裁车道看「谁在原地转」。
+                    "emptyPolls": self.empty_polls(lane),
                 }
             return DONE, {"lanes": out}
 
@@ -586,7 +698,8 @@ SKILLS = [
     (f"{NS}.token.list", "令牌台账", "查看各令牌的持有者与等待队列。", ["lock", "status"]),
     (f"{NS}.token.break", "强拆令牌", "仅仲裁车道可用，回收卡死的令牌；broker 启用管理令牌时须带 adminToken。", ["lock", "admin"]),
     (f"{NS}.mail.send", "投递消息", "向指定车道信箱投递短消息，投完即走。", ["messaging"]),
-    (f"{NS}.mail.poll", "收取消息", "认领本车道信箱里的消息，可长轮询；ackSeconds 内不 ack 会重投。", ["messaging"]),
+    (f"{NS}.mail.poll", "收取消息", "认领本车道信箱里的消息，可长轮询（收到后再安静 settleSeconds 攒成一批；"
+                                   "fromLanes 指定等谁）；随带上次以来的房间事件；ackSeconds 内不 ack 会重投。", ["messaging"]),
     (f"{NS}.mail.ack", "确认消息", "确认已收到，按 poll 给的 claimIds 从信箱删除；过期换代的 claimId 是空操作。幂等。", ["messaging"]),
     (f"{NS}.mail.peek", "预览消息", "只看不取，信箱内容原样保留。", ["messaging"]),
     (f"{NS}.lane.announce", "登记状态", "上报本车道状态并刷新存活时间；可点名 heldTokens 顺带续租。", ["status"]),
@@ -727,7 +840,12 @@ class Handler(BaseHTTPRequestHandler):
             return b.mail_send(data.get("from", lane), data.get("to", ""),
                                data.get("subject", ""), data.get("body", ""), data.get("ref", ""))
         if mtype == f"{NS}.mail.poll":
-            return b.mail_poll(lane, wait_s)
+            settle = data.get("settleSeconds")
+            try:
+                settle_f = None if settle is None or settle == "" else float(settle)
+            except (TypeError, ValueError):
+                return FAILED, {"error": f"settleSeconds 必须是数字，收到 {settle!r}"}
+            return b.mail_poll(lane, wait_s, settle_f, _as_list(data.get("fromLanes")))
         if mtype == f"{NS}.mail.ack":
             return b.mail_ack(lane, _as_list(data.get("claimIds")))
         if mtype == f"{NS}.mail.peek":
@@ -770,16 +888,74 @@ def serve(cfg: pa_config.Config, host: str, port: int) -> None:
         print("\nbroker: 已停止")
 
 
+def transcript(cfg: pa_config.Config, since: str = "", state_dir: Path | None = None) -> str:
+    """把 journal 渲染成一份人能读的 Markdown 纪要：这一波谁拿过什么令牌、谁给谁发过什么、谁换了状态。
+
+    此前要看「这一波发生了什么」得翻各车道台账 + 消息目录 + journal.jsonl 三处；agentchat 的
+    transcript 一条命令出纪要，这里照搬。不读 broker 内存，只读文件——broker 没起来也能出。
+    """
+    sd = state_dir or cfg.state_dir
+    files = [sd / "journal.3.jsonl", sd / "journal.2.jsonl", sd / "journal.1.jsonl", sd / "journal.jsonl"]
+    rows: list[dict] = []
+    for f in files:
+        if not f.is_file():
+            continue
+        for line in f.read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict) and r.get("at", "") >= since:
+                rows.append(r)
+    lines = [f"# 纪要：{cfg['project']}", ""]
+    if not rows:
+        lines.append(f"（{sd} 下没有流水" + (f"，或 {since} 之后没有事件" if since else "") + "）")
+        return "\n".join(lines)
+    lines += [f"- 时间：{rows[0]['at'][:19]} → {rows[-1]['at'][:19]}", f"- 事件：{len(rows)} 条（不含认领 / 确认 / 续租等噪音）", ""]
+    tok = [r for r in rows if r["kind"].startswith("token.") and r["kind"] != "token.renewed"]
+    if tok:
+        lines += ["## 令牌", "", "| 时间 | 令牌 | 事件 | 车道 | 说明 |", "| --- | --- | --- | --- | --- |"]
+        names = {"token.granted": "拿到", "token.released": "放掉", "token.expired": "到期回收", "token.broken": "强拆"}
+        for r in tok:
+            who = r.get("lane") or r.get("by") or r.get("holder") or ""
+            note = r.get("reason") or (f"原持有者 {r['was']['holder']}" if isinstance(r.get("was"), dict) else "") or ""
+            lines.append(f"| {r['at'][11:19]} | {r.get('token', '')} | {names.get(r['kind'], r['kind'])} | {who} | {note} |")
+        lines.append("")
+    mail = [r for r in rows if r["kind"] in ("mail.sent", "mail.dropped")]
+    if mail:
+        lines += ["## 消息", "", "| 时间 | 从 | 到 | 主题 | 备注 |", "| --- | --- | --- | --- | --- |"]
+        for r in mail:
+            if r["kind"] == "mail.dropped":
+                lines.append(f"| {r['at'][11:19]} |  | {r.get('lane', '')} | {r.get('subject', '')} | 丢弃：{r.get('reason', '')} |")
+            else:
+                ref = f"ref {r['ref']}" if r.get("ref") else ""
+                lines.append(f"| {r['at'][11:19]} | {r.get('from', '')} | {r.get('to', '')} | {r.get('subject', '')} | {ref} |")
+        lines.append("")
+    lines += ["## 全部流水（按时间）", ""]
+    skip = {"mail.claimed", "mail.acked", "token.renewed"}
+    for r in rows:
+        if r["kind"] in skip:
+            continue
+        detail = {k: v for k, v in r.items() if k not in ("at", "kind")}
+        lines.append(f"- {r['at'][:19]} `{r['kind']}` {json.dumps(detail, ensure_ascii=False)}")
+    return "\n".join(lines)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", help="parallel.json 路径（默认自动查找）")
     ap.add_argument("--host", help="覆盖配置里的 host（只应绑回环地址）")
     ap.add_argument("--port", type=int, help="覆盖配置里的 port")
     ap.add_argument("--selftest", action="store_true", help="起临时实例跑并发竞态与长轮询自检")
+    ap.add_argument("--transcript", action="store_true", help="把 journal 渲染成 Markdown 纪要到 stdout（不需要 broker 在线）")
+    ap.add_argument("--since", default="", help="配合 --transcript：只看这个 ISO 时间之后的（如 2026-09-02T14:00）")
     args = ap.parse_args()
     cfg = pa_config.load(path=Path(args.config) if args.config else None)
     if args.selftest:
         return selftest(cfg)
+    if args.transcript:
+        print(transcript(cfg, args.since))
+        return 0
     serve(cfg, args.host or cfg["broker"]["host"], args.port or int(cfg["broker"]["port"]))
     return 0
 
@@ -877,7 +1053,7 @@ def selftest(cfg: pa_config.Config) -> int:
     got: list[dict] = []
 
     def poller() -> None:
-        got.append(call({"type": f"{NS}.mail.poll", "lane": "L-P", "waitSeconds": 20}))
+        got.append(call({"type": f"{NS}.mail.poll", "lane": "L-P", "waitSeconds": 20, "settleSeconds": 0}))
 
     th = threading.Thread(target=poller)
     started = time.monotonic()
@@ -1030,7 +1206,7 @@ def selftest(cfg: pa_config.Config) -> int:
     call({"type": f"{NS}.mail.send", "from": arbiter, "to": "L-R", "subject": "重要", "body": "别丢"})
     first = call({"type": f"{NS}.mail.poll", "lane": "L-R", "waitSeconds": 0})       # 认领，不 ack
     started = time.monotonic()
-    second = call({"type": f"{NS}.mail.poll", "lane": "L-R", "waitSeconds": 5}, immediate=False)
+    second = call({"type": f"{NS}.mail.poll", "lane": "L-R", "waitSeconds": 5, "settleSeconds": 0}, immediate=False)
     waited = time.monotonic() - started
     msg2 = second["data"]["messages"][0] if second["data"]["count"] else {}
     ok_redeliver = (first["data"]["count"] == 1 and second["data"]["count"] == 1
@@ -1169,6 +1345,102 @@ def selftest(cfg: pa_config.Config) -> int:
     print(f"[22] 墙钟前拨 1 小时后活着的租约仍在（holder={holder_after_jump}）… {'OK' if ok_clock else 'FAIL'}")
     if not ok_clock:
         failures.append("clock-jump")
+
+    # [23] 攒批：三封信间隔 0.6s 到达，settle 1.5s 的 poll 应一次拿到三封，而不是第一封到就返回
+    isolate()
+
+    def trickle() -> None:
+        for i in range(3):
+            time.sleep(0.6)
+            call({"type": f"{NS}.mail.send", "from": arbiter, "to": "L-B", "subject": f"s{i}", "body": "b"})
+
+    threading.Thread(target=trickle).start()
+    started = time.monotonic()
+    r = call({"type": f"{NS}.mail.poll", "lane": "L-B", "waitSeconds": 15, "settleSeconds": 1.5}, immediate=False)
+    waited = time.monotonic() - started
+    ok_settle = r["data"]["count"] == 3 and r["data"].get("settledSeconds") is not None and 2.5 < waited < 8
+    print(f"[23] settle 1.5s 一次拿到陆续到达的 3 封（拿到 {r['data']['count']}，{waited:.1f}s，应≈3.3s）… {'OK' if ok_settle else 'FAIL'}")
+    if not ok_settle:
+        failures.append("settle")
+    r0 = call({"type": f"{NS}.mail.send", "from": arbiter, "to": "L-B", "subject": "x", "body": "b"})
+    started = time.monotonic()
+    r = call({"type": f"{NS}.mail.poll", "lane": "L-B", "waitSeconds": 15, "settleSeconds": 0}, immediate=False)
+    waited = time.monotonic() - started
+    ok_settle0 = r["data"]["count"] == 1 and waited < 1.0
+    print(f"[23b] settleSeconds=0 有信立刻返回（{waited:.2f}s）… {'OK' if ok_settle0 else 'FAIL'}")
+    if not ok_settle0:
+        failures.append("settle-zero")
+
+    # [24] 定向等待：fromLanes 没到齐就一直等；到齐（并安静）才返回；超时报出差谁
+    isolate()
+
+    def two_replies() -> None:
+        time.sleep(0.5)
+        call({"type": f"{NS}.mail.send", "from": "I-A", "to": arbiter, "subject": "A 的回复", "body": ""})
+        time.sleep(0.5)
+        call({"type": f"{NS}.mail.send", "from": "I-B", "to": arbiter, "subject": "B 的回复", "body": ""})
+
+    threading.Thread(target=two_replies).start()
+    started = time.monotonic()
+    r = call({"type": f"{NS}.mail.poll", "lane": arbiter, "waitSeconds": 15, "settleSeconds": 0,
+              "fromLanes": ["I-A", "I-B"]}, immediate=False)
+    waited = time.monotonic() - started
+    ok_from = r["data"]["count"] == 2 and r["data"].get("missing") == [] and 0.8 < waited < 5
+    print(f"[24] --from I-A,I-B 两封都到才返回（{waited:.1f}s，应≈1s）… {'OK' if ok_from else 'FAIL'}")
+    if not ok_from:
+        failures.append("from-lanes")
+    call({"type": f"{NS}.mail.send", "from": "I-A", "to": arbiter, "subject": "只有 A", "body": ""})
+    started = time.monotonic()
+    r = call({"type": f"{NS}.mail.poll", "lane": arbiter, "waitSeconds": 2, "settleSeconds": 0,
+              "fromLanes": "I-A,I-C"}, immediate=False)
+    waited = time.monotonic() - started
+    ok_missing = (r["data"]["count"] == 1 and r["data"].get("missing") == ["I-C"]
+                  and "I-C" in r["data"].get("advice", "") and 1.5 < waited < 4)
+    print(f"[24b] 没到齐时等满超时、交出手里有的并报「还没收到 I-C」（{waited:.1f}s）… {'OK' if ok_missing else 'FAIL'}")
+    if not ok_missing:
+        failures.append("from-lanes-missing")
+
+    # [25] 事件随 poll 返回：别人的令牌/状态变更下次 poll 顺带看到；自己的不重复送；看过的不再送；事件本身不叫醒
+    isolate()
+    call({"type": f"{NS}.mail.poll", "lane": "I-E", "waitSeconds": 0})       # 把游标对到当前
+    call({"type": f"{NS}.token.acquire", "lane": "I-F", "token": token, "waitSeconds": 0, "leaseSeconds": 600})
+    call({"type": f"{NS}.lane.announce", "lane": "I-F", "state": "进行中", "note": "在改哈希"})
+    call({"type": f"{NS}.lane.announce", "lane": "I-F", "state": "进行中", "note": "在改哈希"})   # 心跳，不是事件
+    call({"type": f"{NS}.token.release", "lane": "I-F", "token": token})
+    call({"type": f"{NS}.token.acquire", "lane": "I-E", "token": token2, "waitSeconds": 0, "leaseSeconds": 600})  # 自己的
+    started = time.monotonic()
+    r = call({"type": f"{NS}.mail.poll", "lane": "I-E", "waitSeconds": 1}, immediate=False)
+    waited = time.monotonic() - started
+    kinds = [e["kind"] for e in r["data"].get("events", [])]
+    ok_events = (kinds == ["token.granted", "lane.state", "token.released"] and r["data"]["count"] == 0
+                 and all(e["by"] == "I-F" for e in r["data"]["events"]) and waited >= 0.9)
+    r2 = call({"type": f"{NS}.mail.poll", "lane": "I-E", "waitSeconds": 0})
+    ok_events = ok_events and r2["data"].get("events") == []
+    print(f"[25] 空 poll 带回别人的 3 条事件（{kinds}），自己的不送、心跳不算、看过不重送、事件不叫醒 … {'OK' if ok_events else 'FAIL'}")
+    if not ok_events:
+        failures.append("events")
+
+    # [26] 空轮计数：连续空 poll 累加；发信 / 收到信 / 换状态归零；waitSeconds=0 的探一下不算；lanes 里能看到
+    isolate()
+    call({"type": f"{NS}.lane.announce", "lane": "I-Z", "state": "待命", "note": ""})
+    call({"type": f"{NS}.mail.poll", "lane": "I-Z", "waitSeconds": 0})
+    a = call({"type": f"{NS}.mail.poll", "lane": "I-Z", "waitSeconds": 1}, immediate=False)["data"]["emptyPolls"]
+    b = call({"type": f"{NS}.mail.poll", "lane": "I-Z", "waitSeconds": 1}, immediate=False)["data"]["emptyPolls"]
+    _, lanes_out = Handler.broker.lane_list()
+    shown = lanes_out["lanes"]["I-Z"]["emptyPolls"]
+    call({"type": f"{NS}.mail.send", "from": "I-Z", "to": arbiter, "subject": "有产出", "body": ""})
+    c = call({"type": f"{NS}.mail.poll", "lane": "I-Z", "waitSeconds": 0})["data"]["emptyPolls"]
+    ok_empty = (a, b, shown, c) == (1, 2, 2, 0)
+    print(f"[26] 连续空轮计数 {a}→{b}，lanes 里显示 {shown}，发信后归零为 {c} … {'OK' if ok_empty else 'FAIL'}")
+    if not ok_empty:
+        failures.append("empty-polls")
+
+    # [27] transcript 只读 journal 出纪要
+    md = transcript(cfg, state_dir=Handler.broker.state_dir)
+    ok_md = "## 消息" in md and "有产出" in md and "## 全部流水" in md and "mail.claimed" not in md
+    print(f"[27] --transcript 从 journal 渲染 Markdown 纪要（含消息表、不含认领噪音）… {'OK' if ok_md else 'FAIL'}")
+    if not ok_md:
+        failures.append("transcript")
 
     httpd.shutdown()
     print()
