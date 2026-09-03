@@ -130,7 +130,9 @@ def _declares_own_dir(cand: Path, root: Path) -> bool:
 
 
 def _data_declares_dir(data: dict, actual: str) -> bool:
-    declared = str(data.get("laneDir") or "").strip("/")
+    # v1 平铺在顶层，v2 在 policy 下。发现阶段不做完整校验：一份写坏的文件不该让「找配置」崩掉。
+    policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    declared = str(data.get("laneDir") or policy.get("laneDir") or "").strip("/")
     return bool(declared) and declared == actual
 
 
@@ -183,16 +185,11 @@ def _status_xy(root: Path, rel: str) -> str:
     return line[:2] if len(line) >= 2 else "  "
 
 
-def _uncommitted_note(root: Path, rel: str, revision: str, in_head: bool) -> str:
-    """rel 相对 HEAD 有什么未提交的差异，用一句人话说出来；没有差异返回空串。"""
+def uncommitted_parts(root: Path, rel: str) -> list[str]:
+    """一个已在 HEAD 里的文件，相对 HEAD 有哪些未提交差异（短语列表，可能为空）。
+    给门禁自己组句用；brief / roster 用 authority_text 里组好的整句。"""
     xy = _status_xy(root, rel)
     x, y = xy[0], xy[1]
-    if not in_head:
-        if xy == "??":
-            return f"{rel} 还没提交进 {revision}——门禁看不到它，按「没有」处理；提交后才生效"
-        if x == "A":
-            return f"{rel} 已暂存但还没提交进 {revision}——门禁看不到它，按「没有」处理；提交后才生效"
-        return ""
     parts = []
     if x == "D":
         parts.append("暂存区里已删除")
@@ -202,6 +199,19 @@ def _uncommitted_note(root: Path, rel: str, revision: str, in_head: bool) -> str
         parts.append("工作区里已删除")
     elif y == "M":
         parts.append("工作区有未提交改动")
+    return parts
+
+
+def _uncommitted_note(root: Path, rel: str, revision: str, in_head: bool) -> str:
+    """rel 相对 HEAD 有什么未提交的差异，用一句人话说出来；没有差异返回空串。"""
+    if not in_head:
+        xy = _status_xy(root, rel)
+        if xy == "??":
+            return f"{rel} 还没提交进 {revision}——门禁看不到它，按「没有」处理；提交后才生效"
+        if xy[0] == "A":
+            return f"{rel} 已暂存但还没提交进 {revision}——门禁看不到它，按「没有」处理；提交后才生效"
+        return ""
+    parts = uncommitted_parts(root, rel)
     if not parts:
         return ""
     return f"{rel} {'、'.join(parts)}，这里按 {revision} 里已提交的版本；门禁也只认那一份"
@@ -228,22 +238,84 @@ def authority_text(root: Path, path: Path, revision: str = "HEAD") -> tuple[str 
     return committed, _uncommitted_note(root, rel, revision, committed is not None)
 
 
-# 权限输入：改任何一个都会改变门禁的判定，所以它们和归属表同源同节奏——只认 HEAD 里已提交的。
-# 其余键（broker、tokens、verifyCommand）是运行参数，改端口不该要求仲裁车道先提交一次。
-# 这是「权威层尽量小」在配置这一层的最小形态；文件本身还没拆成两节，见设计原理 §9。
+# ---------- 配置文件的形状：v1 平铺 / v2 policy + runtime 两节 ----------
+#
+# 权限输入（POLICY_KEYS）：改任何一个都会改变门禁的判定，所以它们和归属表同源同节奏——只认 HEAD 里
+# 已提交的。运行参数（RUNTIME_KEYS）：改端口、加令牌不该要求仲裁车道先提交一次。
+# v2 把两组键分别放进 `policy` 与 `runtime` 两节，让「权威层尽量小」在文件里看得见（设计原理 §9）；
+# v1 平铺格式继续接受。内部一律用平铺形状，所有 cfg["laneDir"] 式的读法不变。
+SCHEMA_VERSION = 2
 POLICY_KEYS = ("project", "laneDir", "rulesFile", "arbiterLane", "laneIdPattern", "ownership")
+RUNTIME_KEYS = ("tokens", "verifyCommand", "broker")
 
 
-def load_authority(root: Path | None = None, revision: str = "HEAD") -> tuple[Config, str]:
-    """给 brief / roster 这类「告诉人或 agent 权限现状」的工具用：权限字段取 HEAD，运行参数取工作区。
+class SchemaError(ValueError):
+    """parallel.json 的结构或版本不被本工具接受。
+
+    是「策略无效」不是「工具崩了」：门禁要拦并指路，不能失败开放——锚点比工具新意味着里面可能有
+    本工具不认识的权限字段，按默认值判等于静默放宽；v2 文件把权限字段写在顶层则会被整个忽略。
+    JSON 本身写坏（json.JSONDecodeError）不属于这里，那仍是仲裁车道手误，走失败开放。
+    """
+
+
+def normalize_schema(data, where: str) -> dict:
+    """把 v1 / v2 两种形状统一成内部平铺形状。校验版本与键的归属，不校验值。"""
+    if not isinstance(data, dict):
+        raise SchemaError(f"{where}: 顶层必须是 JSON 对象")
+    version = data.get("schemaVersion")
+    if version is None or version == 1:
+        if "policy" in data or "runtime" in data:
+            raise SchemaError(f"{where}: 有 policy / runtime 分节却没有 \"schemaVersion\": 2——"
+                              f"两种形状不能混用，加上版本号，并把顶层其余键收进两节之一")
+        return {k: v for k, v in data.items() if k != "schemaVersion"}
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise SchemaError(f"{where}: schemaVersion 必须是正整数，实际是 {version!r}")
+    if version > SCHEMA_VERSION:
+        raise SchemaError(f"{where}: schemaVersion {version} 比本工具支持的 {SCHEMA_VERSION} 新。"
+                          f"升级工具（copy 模式重跑 init.py；link 模式更新库），不要把锚点降级——"
+                          f"新版本里可能有本工具不认识的权限字段，按默认值判等于静默放宽门禁")
+    policy = data.get("policy", {})
+    runtime = data.get("runtime", {})
+    if not isinstance(policy, dict) or not isinstance(runtime, dict):
+        raise SchemaError(f"{where}: policy 与 runtime 都必须是 JSON 对象")
+    extra = sorted(set(data) - {"schemaVersion", "policy", "runtime"})
+    if extra:
+        raise SchemaError(f"{where}: v2 的顶层只能有 schemaVersion / policy / runtime，多出 {extra}。"
+                          f"权限字段（{'、'.join(POLICY_KEYS)}）放进 policy，运行参数（{'、'.join(RUNTIME_KEYS)}）"
+                          f"放进 runtime——写在顶层会被整个忽略，门禁会静默按默认值判")
+    wrong_p = sorted(set(policy) - set(POLICY_KEYS))
+    wrong_r = sorted(set(runtime) - set(RUNTIME_KEYS))
+    if wrong_p:
+        raise SchemaError(f"{where}: policy 里不该有 {wrong_p}；权限字段只有 {list(POLICY_KEYS)}，"
+                          f"运行参数放 runtime")
+    if wrong_r:
+        raise SchemaError(f"{where}: runtime 里不该有 {wrong_r}；运行参数只有 {list(RUNTIME_KEYS)}，"
+                          f"权限字段放 policy")
+    return {**policy, **runtime}
+
+
+def split_schema(flat: dict) -> dict:
+    """平铺 → v2 形状。给接入器与迁移用。"""
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "policy": {k: flat[k] for k in POLICY_KEYS if k in flat},
+        "runtime": {k: flat[k] for k in RUNTIME_KEYS if k in flat},
+    }
+
+
+def load_authority(root: Path | None = None, revision: str = "HEAD", strict: bool = False) -> tuple[Config, str]:
+    """权限字段取 HEAD，运行参数取工作区。
 
     只把归属表改成读 HEAD 不够——`rulesFile` 指向哪个文件、`laneIdPattern` 认哪些车道、
     `arbiterLane` 是谁、`hardRules` 有哪些，全部来自 parallel.json；工作区里改了这几个字段
     没提交，读者与门禁看到的仍是两个世界。
 
-    返回 (cfg, note)。HEAD 里没有配置时退回工作区并说明（首次接入）；HEAD 里配置有歧义时也退回
-    工作区，note 里带上歧义说明——读者工具不做门禁，不该在这里死掉。工作区配置解析不了时
-    全部字段用 HEAD 的。
+    返回 (cfg, note)，cfg.authority 为 "HEAD" 表示权限字段确实来自已提交版本，None 表示退回了工作区。
+
+    strict=False（brief / roster 这类读者）：HEAD 里没有配置时退回工作区并说明（首次接入）；
+    HEAD 配置有歧义或不被接受时也退回工作区，note 里带上原因——读者工具不做门禁，不该在这里死掉。
+    strict=True（门禁）：AmbiguousConfigError / SchemaError / HEAD 里 JSON 写坏都原样抛出，由门禁决定拦还是失败开放。
+    工作区配置解析不了时全部字段用 HEAD 的。
     """
     root = root or repo_root()
     working_err = ""
@@ -258,12 +330,15 @@ def load_authority(root: Path | None = None, revision: str = "HEAD") -> tuple[Co
     try:
         committed = load_revision(root, revision)
     except AmbiguousConfigError as exc:
-        if working is None:
+        if strict or working is None:
             raise
         return working, str(exc)
+    except SchemaError as exc:
+        if strict or working is None:
+            raise
+        return working, f"{revision} 里的 parallel.json 不被本工具接受（{exc}），这里按工作区；门禁此刻会拦"
     except ValueError as exc:
-        # HEAD 里的配置 JSON 写坏了：门禁那边会失败开放。这里同样退回工作区，但要说出来。
-        if working is None:
+        if strict or working is None:
             raise
         return working, f"{revision} 里的 parallel.json 解析不了（{exc}），这里按工作区；门禁此刻会失败开放"
     if committed is None:
@@ -273,12 +348,13 @@ def load_authority(root: Path | None = None, revision: str = "HEAD") -> tuple[Co
                 if working.path is not None else "")
         return working, note
     if working is None:
+        committed.authority = revision
         return committed, f"工作区 parallel.json 解析不了（{working_err}），这里全部按 {revision} 已提交版本"
     data = copy.deepcopy(working.data)
     changed = [k for k in POLICY_KEYS if data.get(k) != committed.data.get(k)]
     for k in POLICY_KEYS:
         data[k] = copy.deepcopy(committed.data[k])
-    cfg = Config(data, root, committed.path)
+    cfg = Config(data, root, committed.path, authority=revision)
     note = ""
     if changed:
         rel = committed.path.relative_to(root).as_posix() if committed.path else "parallel.json"
@@ -472,20 +548,14 @@ def find_config_in_revision(root: Path, revision: str = "HEAD") -> tuple[Path, d
     if pin:
         text = _git_blob(root, revision, pin)
         if text is not None:
-            data = json.loads(text)
-            if not isinstance(data, dict):
-                raise ValueError(f"{revision}:{pin}: 顶层必须是 JSON 对象")
-            return root / pin, data
+            return root / pin, normalize_schema(json.loads(text), f"{revision}:{pin}")
 
     fixed = ("dev/parallel/parallel.json", ".parallel/parallel.json", "parallel.json")
     for rel in fixed:
         text = _git_blob(root, revision, rel)
         if text is None:
             continue
-        data = json.loads(text)
-        if not isinstance(data, dict):
-            raise ValueError(f"{revision}:{rel}: 顶层必须是 JSON 对象")
-        return root / rel, data
+        return root / rel, normalize_schema(json.loads(text), f"{revision}:{rel}")
 
     tree = subprocess.run(
         ["git", "ls-tree", "-r", "--name-only", "-z", revision],
@@ -507,7 +577,7 @@ def find_config_in_revision(root: Path, revision: str = "HEAD") -> tuple[Path, d
         except ValueError:
             continue
         if isinstance(data, dict) and _data_declares_dir(data, Path(rel).parent.as_posix()):
-            found.append((root / rel, data))
+            found.append((root / rel, normalize_schema(data, f"{revision}:{rel}")))
     if len(found) > 1:
         # 任何在自己地盘里能建两层内目录的车道都能提交一份「自证」的 parallel.json，
         # 让这里出现多份。不能挑一份，也不能抛异常让闸失败开放——用 install-hook 把真的那份钉住。
@@ -529,10 +599,12 @@ def _merge(base: dict, override: dict) -> dict:
 
 
 class Config:
-    def __init__(self, data: dict, root: Path, path: Path | None):
+    def __init__(self, data: dict, root: Path, path: Path | None, authority: str | None = None):
         self.data = data
         self.root = root
         self.path = path
+        # 权限字段来自哪个已提交修订（"HEAD"）；None 表示来自工作区。load_authority 填，门禁据此决定归属表与授权也读同一修订。
+        self.authority = authority
 
     def __getitem__(self, key: str):
         return self.data[key]
@@ -585,9 +657,7 @@ def load(root: Path | None = None, path: Path | None = None) -> Config:
     path = path or find_config(root)
     data = {}
     if path is not None and path.is_file():
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError(f"{path}: 顶层必须是 JSON 对象")
+        data = normalize_schema(json.loads(path.read_text(encoding="utf-8")), str(path))
     return Config(_merge(DEFAULTS, data), root, path)
 
 

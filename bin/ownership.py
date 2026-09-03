@@ -132,39 +132,48 @@ ROOT = pa_config.repo_root()
 GATEKEEPING = HOOK or MODE == "review"
 AUTHORITY_AT_HEAD = False
 CFG_NOTE = ""
+
+
+def _schema_blocked(exc: pa_config.SchemaError, where: str) -> None:
+    """锚点的结构 / 版本不被本工具接受：拦并指路。这是策略无效不是闸崩了——锚点比工具新意味着
+    里面可能有本工具不认识的权限字段，按默认值判等于静默放宽；v2 文件把权限字段写在顶层会被整个忽略。"""
+    print(f"==> ownership-gate（{'拦截' if HOOK else '体检'}）：{where}的 parallel.json 不被本工具接受")
+    print(f"    {exc}")
+    print(f"    紧急放行只能显式使用 {pa_config.ENV_GUARD}=off。")
+    sys.exit(block_or_pass() if GATEKEEPING else EXIT_BLOCK)
+
+
 if GATEKEEPING:
     if os.environ.get(pa_config.ENV_CONFIG):
         print(f"==> ownership-gate：门禁档忽略 {pa_config.ENV_CONFIG}，权限输入只从 HEAD 的固定位置 / "
               f"git config {pa_config.GIT_CONFIG_PIN} 读")
+    # 权限字段（POLICY_KEYS）取 HEAD、运行参数取工作区，和 brief / roster 用的是同一个函数——
+    # 「HEAD 是权威」只在 pa_config.load_authority 里写一次。strict：歧义 / 结构不接受 / JSON 写坏
+    # 都原样抛出，由这里决定拦还是失败开放。
     try:
-        committed = pa_config.load_revision(ROOT)
+        CFG, _authority_note = pa_config.load_authority(ROOT, strict=True)
     except pa_config.AmbiguousConfigError as exc:
         # 多份自证配置：任何车道都能在自己地盘里提交一份，这是被人为弄出来的歧义，不是闸崩了。
         # 拦下并指路（install-hook 钉住），不能让它变成 traceback → 退出码 1 → 全体放行。
-        # 配置 JSON 本身写坏仍走失败开放——那是仲裁车道手误，不该锁全体。
         print(f"==> ownership-gate（{'拦截' if HOOK else '体检'}）：HEAD 里的配置有歧义")
         print(f"    {exc}")
         sys.exit(block_or_pass())
-    if committed is None:
+    except pa_config.SchemaError as exc:
+        _schema_blocked(exc, "HEAD 里")
+    # 配置 JSON 本身写坏（JSONDecodeError）不在上面两条里：仍走失败开放——那是仲裁车道手误，不该锁全体。
+    AUTHORITY_AT_HEAD = CFG.authority is not None
+    if not AUTHORITY_AT_HEAD:
         # 第一次接入时可能先装 hook、后提交配置。此时没有已发布权限可读，只能退回工作区；
         # 之后只要 HEAD 里有配置，闸就再也不信工作区里的权限输入。
-        CFG = pa_config.load(ROOT)
         CFG_NOTE = "==> ownership-gate：HEAD 尚无 parallel.json，本次按工作区配置判定（仅用于首次接入）"
-    else:
-        CFG = committed
-        AUTHORITY_AT_HEAD = True
-        if CFG.path and CFG.path.is_file():
-            # 只为了打一句提示而去解析工作区的配置——它可能是坏的，而已发布的权限输入
-            # 已经拿到了。解析失败绝不能把这次判定拖下水（那正是读 HEAD 要避免的事）。
-            try:
-                differs = pa_config.load(ROOT, CFG.path).data != CFG.data
-            except (OSError, ValueError):
-                differs = True
-            if differs:
-                CFG_NOTE = ("==> ownership-gate：parallel.json 有未提交改动，"
-                            "本次按 HEAD 里已提交的版本判定")
+    elif _authority_note:
+        # 只有权限字段的差异才值得说：改端口、加令牌不是门禁的事，也不该要求先提交。
+        CFG_NOTE = "==> ownership-gate：parallel.json 有未提交改动，本次按 HEAD 里已提交的版本判定"
 else:
-    CFG = pa_config.load(ROOT)
+    try:
+        CFG = pa_config.load(ROOT)
+    except pa_config.SchemaError as exc:
+        _schema_blocked(exc, "工作区")
 if CFG_NOTE:
     print(CFG_NOTE)
 RULES = CFG.rules_file
@@ -242,13 +251,9 @@ def parse_table() -> dict[str, list[str]]:
             rel = RULES.resolve().relative_to(ROOT.resolve()).as_posix()
         except ValueError as exc:
             raise ValueError(f"归属表必须在仓库内：{RULES}") from exc
-        proc = subprocess.run(
-            ["git", "show", f"HEAD:{rel}"],
-            cwd=ROOT, capture_output=True, text=True,
-        )
-        if proc.returncode == 0:
-            text = proc.stdout
-        else:
+        # 和 brief / roster 同一个读法（pa_config.authority_text）：只认 CFG.authority 那个修订。
+        text, _ = pa_config.authority_text(ROOT, RULES, CFG.authority or "HEAD")
+        if text is None:
             # 不抛异常（那会变成 traceback + 失败开放，看的人分不出是闸坏了还是自己越界），
             # 也**不退回工作区**：这恰恰是唯一没有可信版本的时刻，不该在此刻去信一个谁都能
             # 写的文件。返回空表 = 只按隐含归属（自己的台账与消息）判，代价接近零：全部路径
@@ -256,13 +261,14 @@ def parse_table() -> dict[str, list[str]]:
             print(f"==> ownership-gate：HEAD 尚无 {rel}，本次只按台账与消息文件判定"
                   f"（归属表要先提交才生效）")
             return owners
+        parts = pa_config.uncommitted_parts(ROOT, rel)
+        if parts:
+            # 对仲裁车道是「记得提交」，对别的车道是「你改了也没用」。工作区删掉、只暂存没提交也算。
+            print(f"==> ownership-gate：归属表有未提交改动（{'、'.join(parts)}），本次按 HEAD 里已提交的版本判定")
     if text is None:
         if not RULES.is_file():
             return owners
         text = RULES.read_text(encoding="utf-8")
-    if AUTHORITY_AT_HEAD and RULES.is_file() and RULES.read_text(encoding="utf-8") != text:
-        # 对仲裁车道是「记得提交」，对别的车道是「你改了也没用」。
-        print("==> ownership-gate：归属表有未提交改动，本次按 HEAD 里已提交的版本判定")
     for lane, cell in pa_config.ownership_rows(text, CFG["laneIdPattern"]):
         entries: list[str] = []
         inherited = ""
@@ -385,7 +391,7 @@ GRANTS: list[dict] = []
 GRANTS_ERROR = ""
 try:
     GRANTS = pa_config.load_grants(
-        ROOT, LANE_DIR, revision="HEAD" if AUTHORITY_AT_HEAD else None,
+        ROOT, LANE_DIR, revision=CFG.authority if AUTHORITY_AT_HEAD else None,
         lane_pattern=CFG["laneIdPattern"], rules_file=CFG["rulesFile"])
 except pa_config.GrantsError as exc:
     # 记下来，但**不要**在这里拦所有人。

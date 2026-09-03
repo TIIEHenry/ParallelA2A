@@ -1,27 +1,32 @@
 {
-  "project": "RedWar",
-  "laneDir": "dev/parallel",
-  "rulesFile": "协作规则.md",
-  "arbiterLane": "G",
-  "laneIdPattern": "^(G|[PRSI]-[A-Z0-9]+)$",
-  "tokens": ["结构令牌", "数值令牌", "文档令牌"],
-  "verifyCommand": "bash Tools/pre-commit.sh",
-  "broker": {
-    "host": "127.0.0.1",
-    "port": 8765,
-    "leaseSeconds": 7200,
-    "maxWaitSeconds": 300,
-    "defaultBlockingWait": 30,
-    "awakeSeconds": 120,
-    "stateDir": ""
+  "schemaVersion": 2,
+  "policy": {
+    "project": "RedWar",
+    "laneDir": "dev/parallel",
+    "rulesFile": "协作规则.md",
+    "arbiterLane": "G",
+    "laneIdPattern": "^(G|[PRSI]-[A-Z0-9]+)$",
+    "ownership": {
+      "codePrefix": "Client/Assets/_Project/Code/",
+      "topLevel": ["docs/", "dev/", "Tools/", "Server/", "Client/", ".github/", ".cursor/",
+                   "README.md", "INDEX.md", "AGENTS.md", "CLAUDE.md"],
+      "hardRules": [{"prefix": ".github/", "lane": "I-CI"}],
+      "wideThreshold": 3,
+      "arbiterPerFileBlocks": false,
+      "sourceSuffixes": [".cs", ".py", ".sh", ".md", ".yml", ".yaml", ".json", ".csproj", ".sln"]
+    }
   },
-  "ownership": {
-    "codePrefix": "Client/Assets/_Project/Code/",
-    "topLevel": ["docs/", "dev/", "Tools/", "Server/", "Client/", ".github/", ".cursor/",
-                 "README.md", "INDEX.md", "AGENTS.md", "CLAUDE.md"],
-    "hardRules": [{"prefix": ".github/", "lane": "I-CI"}],
-    "wideThreshold": 3,
-    "arbiterPerFileBlocks": false,
-    "sourceSuffixes": [".cs", ".py", ".sh", ".md", ".yml", ".yaml", ".json", ".csproj", ".sln"]
+  "runtime": {
+    "tokens": ["结构令牌", "数值令牌", "文档令牌"],
+    "verifyCommand": "bash Tools/pre-commit.sh",
+    "broker": {
+      "host": "127.0.0.1",
+      "port": 8765,
+      "leaseSeconds": 7200,
+      "maxWaitSeconds": 300,
+      "defaultBlockingWait": 30,
+      "awakeSeconds": 120,
+      "stateDir": ""
+    }
   }
 }

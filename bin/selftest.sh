@@ -432,6 +432,7 @@ EOF
 
     grant_cases
     hooks_path_cases "$scratch"
+    schema_cases
     roster_cases "$scratch"
 
     # 普查：初始提交里埋了一个表外源文件，必须被报出来
@@ -585,6 +586,103 @@ hooks_path_cases() {
     git config --unset core.hooksPath
     rm -rf .husky
     install_fixture_hooks
+}
+
+# —— 锚点形状：v1 平铺继续接受；v2 分 policy / runtime 两节并带 schemaVersion ——
+# 夹具本身是 v1，上面全部用例就是 v1 的覆盖。这里把它转成 v2 提交，验证门禁 / 读者行为不变，
+# 以及三种「策略无效」（版本比工具新、权限字段写在顶层、分节却没版本号）被拦而不是失败开放。
+schema_cases() {
+    local out code
+    fresh
+    python3 - "$HERE" <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import pa_config
+p = pathlib.Path("dev/parallel/parallel.json")
+flat = json.loads(p.read_text(encoding="utf-8"))
+p.write_text(json.dumps(pa_config.split_schema(flat), ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    git add dev/parallel/parallel.json && git commit -q -m "锚点改成 v2"
+    git read-tree HEAD
+    run_case_dirty "v2 锚点：自己的文件放行" I-CI 0 "全部在 \`I-CI\` 的归属内" Tools/check.sh
+    git read-tree HEAD
+    run_case_dirty "v2 锚点：越界仍拦并点名主人" I-CORE 1 "属于 G" docs/design.md
+    git read-tree HEAD
+    run_case_dirty "v2 锚点：硬规则仍生效" I-CORE 1 "只有 \`I-CI\` 能改" .github/workflows/ci.yml
+    out="$(bash "$GUARD" lint 2>&1)" && code=0 || code=$?
+    check "v2 锚点：lint 能读" 0 "不存在 canonical owner 歧义" "$code" "$out"
+    out="$(PARALLEL_LANE=I-CORE bash "$HERE/a2a" brief 2>&1)" && code=0 || code=$?
+    check "v2 锚点：brief 能读且硬规则来自 policy" 0 ".github/ 只有 I-CI 能改" "$code" "$out"
+
+    # 运行参数（端口）在工作区改了不提交：门禁不该说「有未提交改动」——那不是它的事
+    python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("dev/parallel/parallel.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+d["runtime"].setdefault("broker", {})["port"] = 18998
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    git read-tree HEAD
+    run_case_dirty "v2 锚点：只改 runtime 不提交时门禁不提示未提交" I-CI 0 "!有未提交改动" Tools/check.sh
+    # 权限字段改了不提交：提示，且按 HEAD 判
+    python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("dev/parallel/parallel.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+d["policy"]["ownership"]["wideThreshold"] = 99
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    git read-tree HEAD
+    run_case_dirty "v2 锚点：改 policy 不提交时提示且按 HEAD 判" I-CI 1 "parallel.json 有未提交改动" \
+        Tools/check.sh docs/design.md Src/Code/Core/Sim/Combat/DirectFire.cs
+    git checkout -q -- dev/parallel/parallel.json
+
+    # 权限字段写在 v2 顶层：会被整个忽略、门禁静默按默认值判——所以是策略无效，拦
+    python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("dev/parallel/parallel.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+d["arbiterLane"] = "I-CORE"
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    git add dev/parallel/parallel.json && git commit -q -m "权限字段写错位置"
+    git read-tree HEAD
+    run_case_dirty "v2 锚点：权限字段写在顶层被拦而非失败开放" I-CI 1 "放进 policy" Tools/check.sh
+    git read-tree HEAD
+    run_case_dirty "v2 锚点：写错位置时说明这是不被接受而不是闸崩了" I-CI 1 "!闸判不了" Tools/check.sh
+    out="$(bash "$GUARD" roster 2>&1)" && code=0 || code=$?
+    check "v2 锚点：写错位置时 roster 说清读不出配置" 2 "v2 的顶层只能有" "$code" "$out"
+
+    # 锚点比工具新：拦，并要求升级工具而不是降级锚点
+    fresh
+    python3 - "$HERE" <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import pa_config
+p = pathlib.Path("dev/parallel/parallel.json")
+d = pa_config.split_schema(json.loads(p.read_text(encoding="utf-8")))
+d["schemaVersion"] = 99
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    git add dev/parallel/parallel.json && git commit -q -m "未来版本的锚点"
+    git read-tree HEAD
+    run_case_dirty "锚点 schemaVersion 比工具新时拦" I-CI 1 "比本工具支持的 2 新" Tools/check.sh
+    git read-tree HEAD
+    run_case_dirty "锚点比工具新时不走失败开放" I-CI 1 "!闸判不了" Tools/check.sh
+
+    # 有分节却没版本号：两种形状不能混用
+    fresh
+    python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("dev/parallel/parallel.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+d["runtime"] = {"tokens": ["结构令牌"]}
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+    git add dev/parallel/parallel.json && git commit -q -m "混用"
+    git read-tree HEAD
+    run_case_dirty "有 policy / runtime 分节却没有 schemaVersion 时拦" I-CI 1 "两种形状不能混用" Tools/check.sh
+    fresh
 }
 
 # —— §3.1 临时归属：授权只有提交进 HEAD 才生效，用一次就自动收回 ——
@@ -1012,10 +1110,17 @@ print('rules=%s' % c.rules_file.is_file())
     (cd "$quoted" && git init -q)
     python3 "$HERE/init.py" "$quoted" --project 'A"B' >/dev/null 2>&1
     out="$(python3 -c "
-import json
-print('project=%s' % json.load(open('$quoted/dev/parallel/parallel.json'))['project'])
+import json, sys
+sys.path.insert(0, '$HERE')
+import pa_config
+d = json.load(open('$quoted/dev/parallel/parallel.json'))
+print('schemaVersion=%s' % d.get('schemaVersion'))
+print('project=%s' % pa_config.normalize_schema(d, 'x')['project'])
+print('top=%s' % ','.join(sorted(d)))
 " 2>&1)" && code=0 || code=$?
     check "项目名含引号时 parallel.json 仍是合法 JSON" 0 'project=A"B' "$code" "$out"
+    check "接入器渲染的是 v2 锚点（schemaVersion 2）" 0 'schemaVersion=2' "$code" "$out"
+    check "v2 锚点顶层只有 schemaVersion / policy / runtime" 0 'top=policy,runtime,schemaVersion' "$code" "$out"
 
     out="$(python3 "$HERE/init.py" "$quoted" --arbiter 'G 主' 2>&1)" && code=0 || code=$?
     check "非法仲裁车道号被拒" 1 "不是合法车道号" "$code" "$out"
