@@ -1,3 +1,7 @@
+[English](../examples/ledger-I-OVEN.md) | 简体中文
+
+---
+
 # 车道 `I-OVEN` · 烤炉温度曲线与出炉事件
 
 > 这是一份**交付后**的台账范例，展示各段该写成什么样、写到什么粒度。真实项目里它在 `dev/parallel/车道/I-OVEN.md`，只有 `I-OVEN` 写。

@@ -65,7 +65,7 @@ DEFAULTS: dict = {
         "stateDir": "",
     },
     "ownership": {
-        # 归属表里的代码路径省略的前缀（RedWar 是 Client/Assets/_Project/Code/）。空串表示不补。
+        # 归属表里的代码路径省略的前缀（如 Client/Assets/_Project/Code/ 或 src/）。空串表示不补。
         "codePrefix": "",
         # 以这些开头的条目不补 codePrefix。空列表 + 空 codePrefix 时不做任何前缀处理。
         "topLevel": [],

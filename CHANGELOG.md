@@ -7,7 +7,7 @@
 - **`install-hook` 曾写死 `.git/hooks/`**：用户设了 `core.hooksPath`（husky、公司统一钩子、全局 `~/.gitconfig` 都会设）时 git 只执行那个目录里的钩子，装完显示成功、门禁从未生效——与 macOS `readlink -f` 那次同形。现在按 `git rev-parse --git-path hooks` 找 git 真正执行钩子的目录，判据是 **`core.hooksPath` 的作用域**（`git config --show-scope`，老 git 从 `--show-origin` 推），不是目录在不在仓库里——local 配置可以指向仓库外、global 配置也可以指向仓库内：local / worktree 是这个仓库自己的决定，指到哪都装进去；global / system 的相对路径（如 `.husky`）git 按每个仓库各自解析，装进本仓库对应的目录；global / system 的绝对路径被本机所有仓库共用，拒绝——装进 `.git/hooks` 等于没装，装进那个目录又会让每个仓库的提交都跑这道闸——并给出两条出路（`git -C <仓库根> config core.hooksPath <绝对 git-dir>/hooks` 单独指回默认目录 / 在全局钩子里加一段只在有策略锚点的仓库才执行的 `if`）。缺 `commit-msg` 的提醒也改看同一个目录。故障排查、接入规范 M6、仲裁手册里的 `cat .git/hooks/pre-commit` 全部改为 `git rev-parse --git-path hooks`。
 - **`a2a brief` 与 `roster` 读的是工作区归属表，门禁读的是 HEAD**——双重真相：仲裁车道加了行还没提交，`brief` 告诉车道「能改」、提交却被拦；点名把新车道报成「没起来」，而真正的问题（表没提交）没人说。新增两个权威层读法，两者改用：`pa_config.authority_text(root, path)` 读归属表的已提交内容，差异用 `git status --porcelain` 判——只比工作区文本会漏掉「工作区把表删了」和「改动只 `git add` 了没提交」两种，现在四种状态（工作区改 / 工作区删 / 暂存区改 / 暂存区删）和「还没提交进 HEAD」「已暂存未提交」都能说出来；`pa_config.load_authority()` 读配置——**只把归属表改成读 HEAD 不够**，`rulesFile` 指向哪个文件、`laneIdPattern` 认哪些车道、`arbiterLane` 是谁、`hardRules` 有哪些全由 `parallel.json` 决定，工作区里改了这几个字段没提交仍是两个世界。它把 `POLICY_KEYS`（`project`、`laneDir`、`rulesFile`、`arbiterLane`、`laneIdPattern`、`ownership`）取自 HEAD、其余运行参数（`broker`、`tokens`、`verifyCommand`）取自工作区——改端口不该要求仲裁车道先提交一次——并返回一句说明哪些权限字段未提交。`brief` 在归属行未提交时明说「HEAD 里的归属表没有你这一行」，`roster` 的应到名单只认 HEAD，两者都把「表未提交 / 配置未提交」连提交命令一起报出。
 - **门禁收口到同一读法。** `ownership.py` 里自己那份「从 HEAD 读配置 / 读归属表」的逻辑换成 `load_authority(strict=True)` 与 `authority_text`：「HEAD 是权威」只在 `pa_config` 里写一次，门禁、`brief`、`roster` 三处不可能再各自漂。`Config.authority` 记权限字段来自哪个修订，归属表与 `grants.json` 跟着它读。行为保持不变（既有全部用例原样通过），两处顺带变准：门禁的「parallel.json 有未提交改动」只在**权限字段**变了才说（改端口不再触发）；「归属表有未提交改动」现在能说出是工作区改了、删了、还是只暂存没提交。
-- **`parallel.json` 拆成 `policy` / `runtime` 两节，带 `schemaVersion: 2`。** `policy` 是权限字段（`project`、`laneDir`、`rulesFile`、`arbiterLane`、`laneIdPattern`、`ownership`），门禁与读者只认 HEAD 里的那一节；`runtime`（`tokens`、`verifyCommand`、`broker`）读工作区——改端口、加令牌不再要求仲裁车道先提交。`init.py` 模板与 `examples/redwar.parallel.json` 改为 v2；v1 平铺格式继续接受、语义相同（内部统一成平铺形状，所有 `cfg["laneDir"]` 式读法不变）。三种「策略无效」按 0.1.1 的分类**拦而不是失败开放**（新增 `SchemaError`，与 `AmbiguousConfigError` 同档）：锚点 `schemaVersion` 比工具支持的新（提示升级工具，不要降级锚点——新版本里可能有本工具不认识的权限字段，按默认值判等于静默放宽）；v2 文件把键写错节（顶层多出别的键、`policy` 里出现运行参数或反过来——写在顶层的权限字段会被整个忽略，门禁静默按默认值判）；有分节却没有版本号（两种形状不能混用）。JSON 本身写坏仍走失败开放。`pa_config.split_schema` 给迁移用，接入规范里给了一句迁移命令与新的配置项全表（多了「节」一列）。
+- **`parallel.json` 拆成 `policy` / `runtime` 两节，带 `schemaVersion: 2`。** `policy` 是权限字段（`project`、`laneDir`、`rulesFile`、`arbiterLane`、`laneIdPattern`、`ownership`），门禁与读者只认 HEAD 里的那一节；`runtime`（`tokens`、`verifyCommand`、`broker`）读工作区——改端口、加令牌不再要求仲裁车道先提交。`init.py` 模板与 `examples/unity-monorepo.parallel.json` 改为 v2；v1 平铺格式继续接受、语义相同（内部统一成平铺形状，所有 `cfg["laneDir"]` 式读法不变）。三种「策略无效」按 0.1.1 的分类**拦而不是失败开放**（新增 `SchemaError`，与 `AmbiguousConfigError` 同档）：锚点 `schemaVersion` 比工具支持的新（提示升级工具，不要降级锚点——新版本里可能有本工具不认识的权限字段，按默认值判等于静默放宽）；v2 文件把键写错节（顶层多出别的键、`policy` 里出现运行参数或反过来——写在顶层的权限字段会被整个忽略，门禁静默按默认值判）；有分节却没有版本号（两种形状不能混用）。JSON 本身写坏仍走失败开放。`pa_config.split_schema` 给迁移用，接入规范里给了一句迁移命令与新的配置项全表（多了「节」一列）。
 - 归属闸自检 +52 例：v2 锚点下放行 / 越界 / 硬规则 / `lint` / `brief` 行为不变，只改 `runtime` 不提交时门禁不提示、改 `policy` 不提交时提示且按 HEAD 判，权限字段写在顶层 / `schemaVersion` 比工具新 / 分节却没版本号三种都被拦且不走失败开放，`roster` 对写错位置的锚点说清读不出，接入器渲染的是 v2 且顶层只有三个键；`hooksPath` 四种作用域 × 路径组合（global 绝对路径拒绝、说出作用域、两条出路、出路 1 带 `-C` 与绝对 git-dir、出路 2 写成 `if` 而不是 `&&`——后者在没锚点的仓库里会以非零退出拦住所有提交——拒绝后两边都没写钩子；global 相对路径 / local 绝对路径 / local 相对路径三种都装进去且真 `git commit` 被拦；global 作用域用 `GIT_CONFIG_GLOBAL` 指到临时文件模拟，不碰真的 `~/.gitconfig`）；归属行未提交时 `roster` 不计入应到、`brief` 不说能改，提交后反转；工作区把 `arbiterLane` 改成自己、`laneIdPattern` 缩到两个、`rulesFile` 指向自己的台账都不提交，`roster` 应到仍按 HEAD、仲裁车道仍是 G、端口照工作区，`brief` 仍指向 G 与 HEAD 的表，两者都点名未提交的字段；工作区删掉归属表、只暂存新行两种情况都仍按 HEAD 并说出来。
 
 **车道窗口一行启动**
@@ -202,12 +202,12 @@ broker 三项：投递从「读后即删」改为 claim → ack；心跳可续�
 - `接入规范.md` M2 从「路径两两零重叠」改为「每个文件有唯一的 canonical owner」，检查方式指向真实存在的 `guard.sh lint`（此前写的是 `guard.sh map` 的重叠告警，那个告警从未实现）。
 - `归属表指南.md` 原则 4 同口径重写；`map` 与 `lint` 的分工写清。
 - 模板与手册里的「路径零重叠 + 跑 map」旧口径全部换成「唯一 canonical owner + 跑 lint」，并写明闸按 HEAD 判定、改表要先提交：`templates/协作规则.md` §3、`templates/职责/_仲裁车道.md`、`仲裁车道手册.md`、`快速上手.md`、`通俗版.md`、`init.py` 的接入后提示。模板最要紧——它会把旧规则一直传播给新接入的项目。
-- 修掉四处指向不存在路径的硬编码 `/home/...`（`SKILL.md` 是 agent 入口，路径错了第一条命令就跑不通）与失效的 `../RedWar` 链接。
+- 修掉四处指向不存在路径的硬编码 `/home/...`（`SKILL.md` 是 agent 入口，路径错了第一条命令就跑不通）与失效的外部相对路径链接。
 - `SKILL.md` 的适用范围收窄为四个必须同时满足的前置条件：可信、同机、路径可拆、构建无需隔离。
 
 ## 0.1.0 · 2026-09-02
 
-从 RedWar 项目的 `dev/parallel/`（协作规则、broker、待命循环、模板）与 `Tools/parallel-guard/`（归属闸）提取并去项目化。
+从早期内部多车道项目的协作规则、broker、待命循环、模板与归属闸提取并去项目化、通用化。
 
 **工具**
 - `init.py` 接入器：渲染模板、拷贝或链接 `bin/`、写 `AGENTS.md` 片段与 Cursor 规则；幂等，不覆盖已存在的模板产物。
@@ -218,7 +218,7 @@ broker 三项：投递从「读后即删」改为 claim → ack；心跳可续�
 - `selftest.sh`：在临时仓库里用合成归属表跑 22 个用例，不再依赖任何具体项目。
 
 **验证**
-- 用 `examples/redwar.parallel.json` 对 RedWar 真实仓库（930 个文件）跑 `map`，输出与 RedWar 内嵌闸逐字节一致。
+- 用 `examples/unity-monorepo.parallel.json` 对真实大型单体仓库（930 个文件）跑 `map`，输出与基准闸逐字节一致。
 
 **文档**
 - README、SKILL.md、通俗版、快速上手、速查卡、仲裁车道手册、归属表指南、故障排查、架构图（8 张 Mermaid）、设计原理、接入规范、协议、术语表、三份范例（职责 / 台账 / 消息）。

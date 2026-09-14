@@ -1,3 +1,7 @@
+[English](../examples/role-I-OVEN.md) | 简体中文
+
+---
+
 # 车道 `I-OVEN` · 烤炉温度曲线与出炉事件（T-012 / T-013）
 
 > 这是一份**写好的**职责书范例，配合 [快速上手](../快速上手.md) 的 Bakery 项目。真实项目里它在 `dev/parallel/职责/I-OVEN.md`，由 `G` 写。看它怎么把「做什么」写到 agent 不需要反问的程度。

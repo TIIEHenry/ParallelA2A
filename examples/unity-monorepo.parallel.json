@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "policy": {
-    "project": "RedWar",
+    "project": "UnityMonoRepo",
     "laneDir": "dev/parallel",
     "rulesFile": "协作规则.md",
     "arbiterLane": "G",

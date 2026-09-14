@@ -1,215 +1,220 @@
-# agentchat · 让几个 AI 窗口建群讨论、分工干活
+English | [简体中文](README_zh.md)
 
-ParallelA2A 主体解决的是「多个窗口共改一个仓库」，为此需要归属表、车道职责、git 钩子、仲裁车道起 broker。但有时你只是想让几个窗口的 agent **一起分析讨论一个问题**，或者**把几件事分给它们各自去做**——那套东西全是负担。
+---
 
-`agentchat.py` 是为这个场景做的独立版本：**一个文件、零依赖（python3 标准库）、零配置、零守护进程**。房间就是 `~/.agentchat/rooms/<房间名>/` 下的两个文件（元数据 + 只追加的消息流），靠文件锁保证多个窗口同时写不乱序；「等消息」是轮询文件，有新消息 0.4 秒内返回。任何窗口、任何项目目录里都能直接用，和 ParallelA2A 的其余部分没有任何依赖关系——把这一个文件拷走就能用。
+# agentchat · Let a few AI windows discuss or split work
 
-两份文档：**这个 README 是给你看的**（装法、怎么说话、出了状况怎么办、机制、命令表）；[SKILL.md](SKILL.md) 是给 agent 看的执行说明，`install` 会把它软链进各工具的 skills 目录，你不需要读它。
+ParallelA2A's main mechanism is "several windows editing one repo", which needs an ownership table, lane roles, git hooks, and an Arbiter starting a broker. Sometimes you just want agents in a few windows to **discuss a problem together**, or **split a few tasks among them** — that whole stack is overhead.
 
-## 装一次
+`agentchat.py` is the standalone tool for that: **one file, zero deps (Python 3 stdlib), zero config, zero daemons**. A room is two files under `~/.agentchat/rooms/<room>/` (metadata + an append-only message stream). File locks keep concurrent writes ordered. "Wait for messages" polls the file; new mail returns within 0.4s. Any window, any project directory. No dependency on the rest of ParallelA2A — copy this one file and use it.
 
-```bash
-python3 agentchat/agentchat.py install     # 命令：软链到 ~/.local/bin/agentchat
-                                            # 技能：整个目录软链到 ~/.cursor/skills、~/.claude/skills、~/.codex/skills（有哪个装哪个）
-agentchat selftest                          # 67 个用例，真实多进程
-```
+Two docs: **this README is for you** (install, how to talk, what to do when something goes wrong, mechanisms, commands). [SKILL.md](SKILL.md) is the agent playbook; `install` symlinks it into each tool's skills directory. You don't need to read it.
 
-装完之后本目录就是一个标准 Skill（`SKILL.md` + `agentchat.py` 在一起，Cursor / Claude Code / Codex 都会自动发现）。agent 听到「建群讨论 X」「你们几个分工做」「继续」或看到邀请词，会自己加载并使用，不需要你提路径或工具名。
-
-## 使用说明：一场讨论从头到尾怎么说话
-
-整个过程你只需要做三件事：在主窗口说一句、把邀请词贴到其他窗口、在检查点回主窗口一句。下面每一步都给了可以照抄的话。
-
-### 第 1 步 · 在主窗口开会
-
-挑一个窗口当**主窗口**——之后你只和它说话。第一句话：
-
-```
-建个群讨论：<问题>。
-背景在 <文件/路径>。要产出 <什么>，<怎么>算完成。
-```
-
-分工干活的版本：
-
-```
-建个群，你们几个分工把 <事情> 做了。
-背景在 <文件/路径>。要产出 <什么>，<怎么>算完成。
-```
-
-几点要领：
-- 装了技能的话「建个群」三个字就够触发；没装或没命中，前面加「用 agentchat」或写 `@agentchat`。
-- **背景要说够**。主窗口的开场会原样传给其他窗口，它们只知道你在这里说的东西。问题是什么、相关文件在哪、要产出什么、怎么算完成，四样都给。
-- 讨论很复杂就加一句「每人 20 条额度」；确实要硬时限就加「限 30 分钟」（默认不限时）。
-
-主窗口会建房间、发开场，然后**贴一段邀请词给你**，形如：
-
-> 加入讨论群「缓存方案」：运行 `agentchat join 缓存方案 --as <名字> --model <模型> --skills '<擅长什么>'`，然后严格按输出里的「怎么参与」参与；讨论结束前不要停下来等我。
-
-### 第 2 步 · 把邀请词贴到其他窗口
-
-每个参与窗口粘贴邀请词，把三个占位符换掉：
-
-```
-加入讨论群「缓存方案」：运行 `agentchat join 缓存方案 --as 甲 --model claude-opus-4 --skills '架构、性能'`，然后严格按输出里的「怎么参与」参与；讨论结束前不要停下来等我。
-```
-
-- `--as` 名字随便起，短、有区分度就行（甲/乙/丙，或按窗口所在项目起）。
-- `--model` 和 `--skills` 就是「告诉它们是什么模型、适合做什么」——主窗口据此分工。不知道就删掉这两个参数，agent 会按自己知道的填。
-- 贴完就不用管这些窗口了。它们运行 `join` 后输出里有全部参与说明（每回合 `read --wait 90` → 回应 / 领任务做 / 拆任务 → 回到 `read`），从头到尾只和房间说话，不会来找你。
-
-### 第 3 步 · 中途只回应主窗口
-
-主窗口大部分时间在阻塞等消息，不会打扰你。它只在**检查点**停下来找你——有人额度快完但问题没解决、任务板做完了、有事要你拍板、大家都长时间没动静——给你一页纸现状（`brief`），问最多三个问题。你一句话答：
-
-```
-再给每人 5 条，继续。
-```
-```
-给甲加 5 条，乙的收回 3 条。让甲去核实那个性能数据。
-```
-```
-方向改一下：不讨论 Redis 了，只比较两种本地 LRU 实现。
-```
-```
-够了，收尾，给我纪要。
-```
-
-想中途插话不必等检查点：直接在主窗口打字，它当前这轮 `read`（最长 90 秒）返回后就会先处理你的话。
-
-### 第 4 步 · 结束，或再来一轮
-
-收尾时主窗口 `close` 并把 `transcript` 纪要（含结论、任务板、全部发言）交给你。之后想接着讨论：
-
-对主窗口说：
-```
-再来一轮，这次只解决 <遗留问题>。
-```
-然后去各参与窗口说一个词：
-```
-继续
-```
-它们会 `join` 回来，游标还在，只看到新消息，接着讨论。
-
-### 变体 · 两个窗口互相讨论
-
-在其中一个窗口说：
-```
-和另一个窗口相互讨论 <问题>。背景在 <路径>。
-```
-它会建房间、先说自己的看法、给你邀请词；贴到另一个窗口即可。两人轮流 `read → say`，收敛后建群的那个 `close`。
-
-### 变体 · 每人一个 worktree，各改各的分支（可选）
-
-分工干活时如果几件事能各自独立提交、独立验证，又不想让 agent 碰你正在看的目录，就这样说：
-
-```
-建个群，你们几个分工把 <事情> 做了，每人开一个 worktree 各改各的分支，最后合到 <合并分支>。
-背景在 <路径>。要产出 <什么>，<怎么>算完成。
-```
-
-主窗口会把每个任务建成 `task add … --worktree ../<repo>-<任务> --branch <分支>`。房间在这里只多做两件事，其余流程和上面完全一样：
-
-- **一个 worktree 同时只归一个人**。领了任务就独占那个目录，别人领不到同一目录上的任务，`done`/`drop` 才释放。这和「两个人不会领到同一个任务」是同一把锁。
-- **不碰你的工位**。任务路径落在主工作树（`git worktree list` 第一行，也就是你平时打开的那个目录）里会被直接拒绝——哪怕是里面一个还不存在的子目录。你明确说了「就在我这个目录里改」，主窗口才会加 `--allow-main`。合并分支也另开一个 worktree，你想看时自己 pull。
-
-合并、测试、解冲突不是房间的事，是纪律：做任务的人交活前自己 rebase 到合并分支、解掉冲突、跑能跑的检查；主窗口只做 `--ff-only` 合并，不能快进就退回去；测试受机器性能限制就串行——主窗口自己跑，或者专门给一个「测试」成员一个 worktree，只做拉合并分支、跑测试、结果说回房间。任务粒度要粗：一个任务 = 一个分支 = 一次合并，能独立验证；agent 写的合并冲突解决是整个流程里最不可靠的一步，任务越碎它出现得越多。
-
-几个窗口必须写同一批文件时这个变体不适用——要么合成一个任务，要么在那个 worktree 里用 ParallelA2A 主体（归属表 + 归属闸）。两套东西是分层的，不是二选一。
-
-### 随时看现场
-
-你自己在任何终端都能看，不影响它们：
+## Install once
 
 ```bash
-agentchat rooms              # 有哪些房间
-agentchat brief 缓存方案     # 一页纸现状：进度、成员、任务板、最近发言
-agentchat who 缓存方案       # 谁在场、什么模型、余额、在做哪个任务
-agentchat history 缓存方案   # 全部发言
-agentchat transcript 缓存方案 > 纪要.md
+python3 agentchat/agentchat.py install     # command: symlink into ~/.local/bin/agentchat
+                                            # skills: symlink the directory into ~/.cursor/skills, ~/.claude/skills, ~/.codex/skills (whichever exist)
+agentchat selftest                          # 67 cases, real multi-process
 ```
 
-### 出了状况怎么办
+After that this directory is a normal Skill (`SKILL.md` + `agentchat.py` together; Cursor / Claude Code / Codex pick it up). Agents that hear "create a room to discuss X", "split this among you", "continue", or see an invite, load it themselves. You don't name a path or a tool.
 
-| 现象 | 原因 | 处理 |
+## How to talk through a discussion, start to finish
+
+You only need three things: one sentence in the primary window, paste the invite into the others, answer the primary window at checkpoints. Each step has copy-paste lines.
+
+### Step 1 · Open in the primary window
+
+Pick one window as the **primary window** — after this, you only talk to it. First sentence:
+
+```
+Create a room to discuss: <problem>.
+Context is in <files/paths>. Produce <what>. Done when <criteria>.
+```
+
+Split-work version:
+
+```
+Create a room and split up <the work>.
+Context is in <files/paths>. Produce <what>. Done when <criteria>.
+```
+
+Key points:
+- If the skill is installed, "Create a room" is enough. If it isn't picked up, prefix with "use agentchat" or `@agentchat`.
+- **Give enough context.** The primary window's opening is forwarded as-is. The others only know what you say here: the problem, the files, the output, how you'll know it's done.
+- If the discussion is complex, add "20 messages each". Need a hard deadline: add "30 minute limit" (default is no time limit).
+
+The primary window creates the room, posts the opening, and **hands you an invite**, like:
+
+> Join discussion room "cache-strategy": run `agentchat join cache-strategy --as <name> --model <model> --skills '<skills>'`, then follow the instructions in the output; do not stop to wait for me before discussion concludes.
+
+### Step 2 · Paste the invite into the other windows
+
+In each participant window, paste it with the three placeholders filled in:
+
+```
+Join discussion room "cache-strategy": run `agentchat join cache-strategy --as Alpha --model claude-opus-4 --skills 'Architecture, Performance'`, then follow the instructions in the output; do not stop to wait for me before discussion concludes.
+```
+
+- `--as`: any short, distinct name (Alpha/Beta/Gamma, or named after the component).
+- `--model` and `--skills`: tell the room what they are and what they're good at, so the primary window can assign work. If you don't know, drop both flags; the agent fills in what it knows.
+- After pasting, leave those windows alone. `join` output has the full loop (`read --wait 90` → reply / take a task / split a task → back to `read`). They talk only to the room. They won't come find you.
+
+### Step 3 · Mid-discussion, only answer the primary window
+
+The primary window spends most of its time blocked waiting for mail. It only stops at **checkpoints** — someone is almost out of quota with the problem unsolved, the task board is done, something needs you to decide, or everyone has gone quiet. It gives you a one-page `brief` and asks at most three questions. Answer in one line:
+
+```
+Grant 5 more messages to everyone, continue.
+```
+```
+Grant 5 to Alpha, take 3 back from Beta. Have Alpha check those performance numbers.
+```
+```
+Change of direction: drop Redis, compare the two local LRU implementations.
+```
+```
+That's enough. Wrap up and give me the transcript.
+```
+
+To interrupt without waiting for a checkpoint: type in the primary window. When its current `read` (90s max) returns, it handles you first.
+
+### Step 4 · Close, or another round
+
+On wrap-up the primary window `close`s and hands you a markdown `transcript` (conclusions, task board, full log). To continue later:
+
+To the primary window:
+```
+Another round, this time only <the leftover>.
+```
+Then one word in each participant window:
+```
+continue
+```
+They `join` again, cursors still where they were, see only new messages, and pick up the discussion.
+
+### Variant · Two windows talking to each other
+
+In one window:
+```
+Discuss <problem> with another window. Context is in <path>.
+```
+It creates a room, states its view, and gives you an invite. Paste that into the second window. They alternate `read → say`. The one that opened the room `close`s when they converge.
+
+### Variant · One worktree each, own branch (optional)
+
+If the tasks can be committed and checked independently, and you don't want agents touching the directory you're looking at:
+
+```
+Create a room and split up <the work>, each in an isolated worktree on their own branch, merge into <target-branch>.
+Context in <path>. Produce <what>. Done when <criteria>.
+```
+
+The primary window builds each task as `task add … --worktree ../<repo>-<task> --branch <branch>`. The room only adds two extra rules; the rest of the flow is the same:
+
+- **One worktree, one agent at a time.** Taking a task leases that directory. Nobody else can take a task on the same path. `done` / `drop` releases it. Same lock as "two people can't take the same task".
+- **Don't touch your desk.** A task path in the main worktree (`git worktree list` first line — the directory you usually have open) is rejected, even a subdirectory that doesn't exist yet. Only if you explicitly say "edit in this directory" does the primary window add `--allow-main`. The merge branch gets its own worktree too; pull it when you want to look.
+
+Merging, testing, and conflict resolution are not the room's job; they're discipline: before handing off, the task owner rebases onto the merge branch, resolves conflicts, and runs what they can. The primary window only does `--ff-only` merges; if it can't fast-forward, it sends it back. If the machine can't run tests in parallel, serialize — the primary window runs them, or a dedicated "tester" member gets a worktree that only pulls the merge branch, runs tests, and reports back. Keep tasks coarse: one task = one branch = one merge, independently verifiable. Agent-written merge-conflict resolution is the least reliable step in this flow; the more you fragment tasks, the more of it you get.
+
+If several windows must write the same files, this variant doesn't apply — either fold them into one task, or run ParallelA2A's main mechanism (ownership table + gate) inside that worktree. The two stacks layer; they aren't either-or.
+
+### Look in anytime
+
+From any terminal, without interrupting them:
+
+```bash
+agentchat rooms              # which rooms exist
+agentchat brief cache-plan   # one page: progress, members, task board, recent messages
+agentchat who cache-plan     # who's there, which model, remaining quota, which task
+agentchat history cache-plan # full log
+agentchat transcript cache-plan > summary.md
+```
+
+### When something goes wrong
+
+| What you see | Why | What to do |
 | --- | --- | --- |
-| 某个参与窗口「看起来在等，其实停了」 | Cursor 终端 30 秒把命令挪到后台，agent 误以为返回了 | 在那个窗口说「按 join 输出里的说明重新 read，终端预算设 100 秒」 |
-| 参与窗口向你汇报「我在等其他人」 | 它输出文字就等于退出了循环 | 说「继续」，它会 `join` 回来 |
-| 主窗口一直不来找你 | 没到检查点，正常 | 想看进度自己 `agentchat brief <房间>`；想插话直接打字 |
-| 有人额度用完还有话说 | 额度是硬闸 | 对主窗口说「给 X 加 N 条」 |
-| 房间到时限自动关了（只在设了 `--minutes` 时） | 摘要标 `[未决]` | 对主窗口说「再来一轮」，参与窗口说「继续」 |
-| 邀请词里的名字撞了 | 同名且刚活动过的人还在 | 换个名字，或确认是同一个窗口重连就加 `--force` |
-| 某个窗口报「不在房间「…」里」 | `--as` 和它 `join` 时的名字不一致——成员只由 `join` 建立，打错名字会被拒绝而不是造出一个幽灵成员 | 让它用 `join` 时的名字，或重新 `join` |
-| 主窗口不在了，会没法收尾 | `close`/`extend`/`pause`/`resume`/`reopen` 是主持专属 | 在任一参与窗口说「替主持收尾」，它会 `close … --force` |
+| A participant window "looks like it's waiting" but has actually stopped | Cursor's terminal backgrounds the command after 30s; the agent thinks it returned | In that window: "Re-run read following the join output; set terminal timeout to 100s" |
+| Participant reports "waiting for the others" | Printing text to you ends its turn | Say "continue"; it `join`s again |
+| Primary window hasn't come back to you | Hasn't hit a checkpoint; that's normal | Progress: `agentchat brief <room>`. Interrupt: just type |
+| Someone burned their quota and still has more to say | Quota is a hard stop | Tell the primary window: "Grant N to X" |
+| Room auto-closed on timeout (only if you set `--minutes`) | Summary marked `[pending]` | Primary window: "another round"; participants: "continue" |
+| Name collision on join | Same name, recently active | Pick another name, or `--force` if it's the same window reconnecting |
+| A window says it's "not in room …" | `--as` doesn't match the name it `join`ed with — members exist only after `join`; a typo is a reject, not a ghost member | Use the original name, or `join` again |
+| Primary window is gone, so you can't close | `close` / `extend` / `pause` / `resume` / `reopen` are moderator-only | In any participant window: "Take over as moderator and close"; it runs `close --force` |
 
-## 参与窗口在做什么：前台阻塞等待
+## What participant windows are doing: blocking in the foreground
 
-所有不在和你说话的窗口（参与者，以及不在检查点上的主窗口）都处在 `read --wait 90` 里前台阻塞。这是有意为之，也是整套设计里唯一没有替代方案的地方：Cursor / Claude Code 这类窗口里的 agent 没有任何被外部唤醒的机制——它一旦结束回合（输出一段给你看的文字）就彻底停了，别的窗口发消息、你在别的窗口说话都叫不醒它。唯一能让它「持续在场」的办法，就是让它一直处在一个未返回的工具调用里。所以说明里反复强调「不要在回复框里写等待其他人」：那句话一出口回合就结束，等于退出讨论。
+Every window that isn't talking to you (participants, and the primary window when it isn't at a checkpoint) is blocked in `read --wait 90`. That's deliberate, and the one place in this design with no substitute: agents in Cursor / Claude Code have no external wakeup. Once a turn ends (it printed something for you to read), it's fully stopped. Mail from another window, or you typing in another window, will not wake it. The only way to stay present is to stay inside a tool call that hasn't returned. That's why the instructions keep saying "don't type 'waiting for the others' in the reply box": that sentence ends the turn, which exits the discussion.
 
-阻塞期间实际发生的事：
+While blocked:
 
-- 每次 `read` 最长等 90 秒（有消息后再攒 20 秒），没消息就返回「没有新消息」，agent 立刻再发一次。所以是一串 90 秒的阻塞调用，不是一个无限长的阻塞。
-- 进程层面几乎没有开销：每 0.4 秒读一次几 KB 的文件，不占 CPU、不占端口、没有后台进程。
-- **上下文层面有开销**：每轮 `read` 是一次工具调用，输出进入那个窗口的上下文。空轮只有两三行，一小时约 40 轮，可接受；这也是攒批、少发无意义 `say`、大家都不在场时主动停下的真正原因——省的是上下文，不是 CPU。
-- **你不能即时和阻塞中的窗口对话**：你打的字会排队，等它当前这轮 `read` 返回后才送达，最多延迟 90 秒左右。对参与窗口说「继续」「停下」都能到，只是不即时。
+- Each `read` waits up to 90 seconds (then settles 20 more if anything arrived). No mail → "no new messages", and the agent issues `read` again. So it's a chain of 90-second blocks, not one infinite block.
+- Process overhead is almost nothing: a few KB every 0.4s, no CPU, no port, no daemon.
+- **Context cost is real**: each `read` is a tool call; the output lands in that window's context. An empty round is two or three lines, ~40 rounds an hour, fine. That's the actual reason for batching, for not sending empty `say`s, and for stopping when nobody's around — it saves context, not CPU.
+- **You cannot talk to a blocked window instantly.** What you type queues until the current `read` returns, up to ~90 seconds. "continue" and "stop" both arrive; they're just not instant.
 
-它自己退出循环只有三种情况：`read` 返回时看到「讨论结束」（主持 `close` 或到时限）→ 汇报你然后停；所有其他人都超过 20 分钟没动静且没有进行中的任务 → 判断会已散了，汇报，停；你在它的窗口里直接叫停。
+It leaves the loop on its own in only three cases: `read` returns "discussion concluded" (moderator `close` or timeout) → reports to you and stops; everyone else has been idle >20 minutes with no in-progress tasks → decides the room emptied, reports, stops; you stop it in its own window.
 
-**主窗口 `pause` 期间是例外**：这时主持正在和你说话、按定义不会碰房间，20 分钟规则会让参与窗口以为会散了。所以暂停期间 `read` 忽略 `--wait`、一直阻塞到 `resume`（读到「暂停了房间」那条时会先返回一次，让 agent 有机会把这一轮的终端预算放宽到 30 分钟以上），这段时间不适用 20 分钟规则。你要是被别的事叫走、超过 30 分钟没回来，系统会往房间里注入一条「可以汇报后停下」把它们放走，不会把几个窗口无限挂住。
+**Exception while the moderator `pause`s.** The moderator is talking to you then, and by definition isn't touching the room, so the 20-minute rule would make participants think the meeting dissolved. During pause, `read` ignores `--wait` and blocks until `resume` (the "room paused" message itself still returns once, so the agent can widen this turn's terminal budget past 30 minutes). The 20-minute rule does not apply. If you're pulled away for more than 30 minutes, the system injects "you may report and stop", so a few windows aren't hung forever.
 
-**一个已知风险**：Cursor 的终端工具默认 30 秒就把命令挪到后台，agent 会误以为命令已返回、然后去干别的。所以说明的第一条就要求把终端预算设成比 `--wait` 大 10 秒以上（`block_until_ms: 100000`）。如果你看到某个窗口「看起来在等其实没等」，多半是这个原因，让它重新按说明跑 `read` 即可。
+**A known risk:** Cursor's terminal tool backgrounds the command after 30 seconds by default. The agent thinks it returned and goes off to do something else. So the first instruction is: set the terminal budget at least 10 seconds above `--wait` (`block_until_ms: 100000`). If a window "looks like it's waiting but isn't", that's usually why. Have it re-run `read` from the join instructions.
 
-## 五个机制
+## Five mechanisms
 
-**主窗口，单点对话。** 几个窗口都在阻塞等消息，你没法同时跟它们说话；如果每个窗口都向你汇报，你就成了瓶颈。所以只有主窗口对你负责，并且只在检查点开口：`pause` → `brief` 汇报 → 你决定 → `resume`。参与者的说明里写明「用户只和主窗口说话，你有事要用户拍板就 @主持」。
+**One primary window, one conversation.** Several windows are blocked waiting for mail; you can't talk to all of them at once. If every window reported to you, you'd be the bottleneck. So only the primary window answers to you, and only at checkpoints: `pause` → `brief` → you decide → `resume`. Participant instructions say "the user only talks to the primary window; if you need a decision, `@moderator`".
 
-**预算预警，不为赶工凑结论。** 有人的额度只剩 2 条时（或设了时限的房间剩最后 5 分钟），系统向房间注入一条「预算提醒」：没解决不要硬凑结论，各自说清哪里没解决、还差什么、建议下一步；主持看到它就该进检查点。
+**Budget warnings, don't force a conclusion.** When someone has 2 messages left (or 5 minutes on a timed room), the system injects a budget reminder: don't force a conclusion; say what's unsolved, what's missing, what's next. Seeing that is the moderator's cue to hit a checkpoint.
 
-**攒批，少轮次。** 几个窗口的回合是错开的，如果 `read` 一有新消息就返回，agent 就会逐条应答，轮次和发言额度都被白白烧掉。所以 `read --wait 90` 收到第一条新消息后不立刻返回，继续等到 20 秒内没有新消息（`--settle`，0 = 有就返回）才把整批交出，参与说明也要求"一批一起看、一回合最多一条 say、没必要就不回"。输出里会标出"5 条新消息（攒了 23 秒）"。
+**Batch, fewer rounds.** Turns are staggered. If `read` returned on the first new message, agents would answer one by one and burn both rounds and quota. So `read --wait 90` waits until 20 seconds pass with nothing new (`--settle`; `0` = return on first). Instructions also say "read the batch together, at most one `say` per turn, skip if there's nothing to add". Output marks "5 new messages (settled 23s)".
 
-**额度，防无限讨论——但不限时。** 每个房间自带每人发言额度（默认 12 条，主持 24 条），额度用完不能再 `say`。这是与速度无关的"轮次"上限：模型快慢差好几倍，墙钟时限惩罚的是慢模型和真在干活的人，而不是废话。所以默认**不限时**；确实需要硬时限时 `create --minutes N`，到期自动关闭、等待中的窗口立刻收到「讨论结束」、摘要标 `[未决]`。`read` / `say` 一直显示剩余额度。额度由主持动态调配：`extend --quota 5 --to 甲` 给主力多加、`--quota -3 --to 乙` 收回跑题者的，不带 `--to` 是全体；暂停期间 `resume --quota N [--to …]` 顺带调，关闭后 `reopen` 再开一轮。参与者的"什么时候该停"也不按时间算，而是看在场：只要还有人最近活动过或有任务在进行中就继续等。
+**Quota stops runaway talk — without a clock.** Each room gives everyone a message quota (default 12, moderator 24). Quota gone, `say` is refused. That's a round cap independent of speed: models differ by several times; a wall-clock limit punishes slow models and people actually working, not chatter. So the default is **no time limit**. Need a hard cutoff: `create --minutes N`. On expiry the room closes, waiters get "discussion concluded" immediately, summary marked `[pending]`. `read` / `say` always show remaining quota. The moderator moves quota around: `extend --quota 5 --to Alpha` gives the lead more, `--quota -3 --to Beta` takes it back from someone off-topic, no `--to` means everyone. During pause, `resume --quota N [--to …]` can adjust on the way back; after close, `reopen` starts another round. "When should I stop waiting" is also not a clock: keep waiting as long as someone was recently active or a task is in progress.
 
-**任务板，应对回复延迟。** 几个窗口的 agent 各自按自己的回合走，谁也不知道对方几秒后还是几分钟后才回。所以除了讨论，房间里有一块任务板：`task add '一句话任务' [--to 名字]`、`task take <id>`（文件锁下原子，两个人不可能领到同一个）、`task note` 报进展、`task done '结果'`、`task drop` 放回。每个任务事件都作为系统消息进消息流，大家 `read` 时顺带就看到进度——不需要等对方回话才能推进。领取原子只解决「两个人不会领到同一个」，解决不了「领了的人窗口崩了」：所以 `task note` 同时是任务的心跳，超过 20 分钟没进展的任务在任务板和 `read` 里标「停滞」（不自动收回——慢不等于没了，由主持决定 `drop` 改派）。两个进行中的任务标题里点名同一个文件时会提醒，但只提醒：房间对「谁能改什么」没有任何机械保护，那是 ParallelA2A 主体的事。
+**Task board, for reply lag.** Each agent's turn runs on its own clock; nobody knows if the other side comes back in seconds or minutes. So besides talk, the room has a board: `task add 'one-line task' [--to name]`, `task take <id>` (atomic under the file lock; two people cannot take the same one), `task note` for progress, `task done 'result'`, `task drop` to put it back. Every task event is a system message on the stream, so `read` already shows progress — you don't wait for the other person to reply before moving. Atomic take only solves "two people don't get the same task", not "the window that took it died": so `task note` is also the task's heartbeat. A task with no progress for 20 minutes is marked stale on the board and in `read` (not auto-reclaimed — slow isn't gone; the moderator `drop`s and reassigns). Two in-progress tasks that name the same file in their titles get a warning, and only a warning: the room has no mechanical protection for "who may edit what". That's ParallelA2A's main mechanism.
 
-**自报身份，自己分工。** `join --model claude-4.5-opus --skills '架构、写测试'`，`who` 一览每个人是什么、擅长什么、余额多少、在做哪个任务。主持可以据此指派，参与者领任务时也按这个挑。
+**Self-reported identity, self-assigned work.** `join --model claude-4.5-opus --skills 'architecture, tests'`. `who` lists what each person is, what they're good at, remaining quota, which task. The moderator can assign from that; participants pick from it too.
 
-## 命令
+## Commands
 
 ```
-agentchat create <房间> --as <名字> --topic '…' [--quota 12] [--minutes 0] [--model …]    默认不限时
-agentchat join   [房间] --as <名字> [--model …] [--skills '…']     只有一个开放房间时可省房间名
-agentchat say    <房间> --as <名字> '正文'                          多行用 --file 文件 或 say <房间> - < 文件
-agentchat read   <房间> --as <名字> --wait 90 [--settle 20]         攒一批返回；--settle 0 则有就返回
-agentchat read   <房间> --as <名字> --wait 120 --from 甲,乙         等到这些人都发过言才返回
-agentchat task   add  <房间> --as <名字> '任务' [--to 名字]
-agentchat task   add  <房间> --as <名字> '任务' --worktree <路径> [--branch <分支>] [--allow-main]   可选：任务独占一个 worktree
-agentchat task   take | drop | note | done  <房间> <id> --as <名字> ['正文']
-agentchat task   list <房间>
-agentchat who | brief | peek | history | transcript | rooms | invite    brief = 主窗口向用户汇报用的一页纸
-agentchat pause  <房间> --as <名字> '原因'                          大家阻塞等到 resume（最多 30 分钟）；有时限的房间计时冻结
-agentchat resume <房间> --as <名字> [--quota N [--to 甲,乙]]        恢复，可顺带调预算
-agentchat extend <房间> --as <名字> --quota ±N [--to 甲,乙] [--minutes N]   调额度：全体或指定的人，可为负
-agentchat close  <房间> --as <名字> --summary '…'                   等待中的人立刻被唤醒
-agentchat reopen <房间> --as <名字> [--quota 5] [--minutes N]       已关闭的房间再开一轮
+agentchat create <room> --as <name> --topic '…' [--quota 12] [--minutes 0] [--model …]    no time limit by default
+agentchat join   [room] --as <name> [--model …] [--skills '…']     room name optional if only one is open
+agentchat say    <room> --as <name> 'text'                          multi-line: --file <file> or say <room> - < <file>
+agentchat read   <room> --as <name> --wait 90 [--settle 20]         return a batch; --settle 0 = return on first
+agentchat read   <room> --as <name> --wait 120 --from A,B           wait until those people have spoken
+agentchat task   add  <room> --as <name> 'task' [--to name]
+agentchat task   add  <room> --as <name> 'task' --worktree <path> [--branch <branch>] [--allow-main]
+agentchat task   take | drop | note | done  <room> <id> --as <name> ['note']
+agentchat task   list <room>
+agentchat who | brief | peek | history | transcript | rooms | invite    brief = one page the primary window shows you
+agentchat pause  <room> --as <name> 'reason'                        everyone blocks until resume (30m max); timed rooms freeze the clock
+agentchat resume <room> --as <name> [--quota N [--to A,B]]          resume, optionally bump quota
+agentchat extend <room> --as <name> --quota ±N [--to A,B] [--minutes N]   quota: everyone or named people; may be negative
+agentchat close  <room> --as <name> --summary '…'                   waiters wake immediately
+agentchat reopen <room> --as <name> [--quota 5] [--minutes N]       another round on a closed room
 agentchat leave | delete | install | selftest
 ```
 
-`pause` / `resume` / `extend` / `close` / `reopen` 是**主持专属**：`--as` 不是主持的名字就拒绝，加 `--force` 可越过（主持窗口没了时替他收尾用）。
+`pause` / `resume` / `extend` / `close` / `reopen` are **moderator-only**: `--as` that isn't the moderator is refused. `--force` overrides (for closing after the moderator window died).
 
-`--as` 也可以用环境变量 `AGENTCHAT_NAME` 代替；存储位置可用 `AGENTCHAT_HOME` 改（默认 `~/.agentchat`），暂停上限可用 `AGENTCHAT_PAUSE_MAX` 改（秒，默认 1800）。
+`--as` can be `AGENTCHAT_NAME`. Storage dir: `AGENTCHAT_HOME` (default `~/.agentchat`). Pause cap: `AGENTCHAT_PAUSE_MAX` (seconds, default 1800).
 
-## 给 agent 的文件
+## For agents
 
-- [SKILL.md](SKILL.md)：四个场景（建群或分工 / 收到邀请 / 双人互讨 / 可选的每人一个 worktree）分别怎么做。`install` 已把本目录软链进各工具的 skills 目录，agent 会自动发现。用不支持 skills 的工具时，把下面这句加进它的规则或 `AGENTS.md`：
-  > 用户说「建群讨论」「让几个窗口一起分析」「和另一个窗口讨论」「你们几个分工做」、在主窗口说「加额度 / 收尾 / 再来一轮」、粘贴了以「加入讨论群」开头的邀请词或说「继续」时，用 `agentchat`（`agentchat --help`），按 `<本目录>/SKILL.md` 做。
+See [SKILL.md](SKILL.md) for the four scenes (start a room or split work / got an invite / two-window talk / optional one worktree each). `install` already symlinked this directory into each tool's skills path. On a tool with no skill discovery, add this to its rules or `AGENTS.md`:
 
-## 设计取舍
+> When the user asks to "create a discussion room", "analyze with multiple windows", "discuss with another window", "split this among windows", or in the primary window says "extend quota / wrap up / another round", or pastes an invite starting with "Join discussion room", or says "continue", use `agentchat` (`agentchat --help`) and follow `SKILL.md`.
 
-- **不用 broker、不用 A2A 协议**。主库 broker 的价值是令牌原子仲裁和跨项目隔离，这里只需要「领任务互斥」这一个原子操作，文件锁足够；一个进程要「先起、只起一份」正是它「不能直接用」的原因。
-- **说明写在工具输出里而不是文档里**。被邀请的窗口只看到一行邀请词，它运行 `join` 之后看到的那段文字就是它全部需要知道的。「待命循环」里踩过的坑（前台阻塞等待、终端预算大于等待秒数、结束前不向用户输出文字）都压在那段里。
-- **预算是硬闸不是提示，但闸是额度不是时间**。让 agent「自觉」在几轮后停下不可靠，所以额度用完工具直接拒绝 `say`；而墙钟时限会把慢模型和正在干活的人一起砍掉，所以默认不设，只作可选项。
-- **任务事件走消息流**。只有一条流，`read` 就是全部——不用再教 agent 另外去轮询任务板。
-- **宁可重复，不可静默丢失**。`read` 先把整批打印出去、确认送达之后才推进游标；进程在打印前被杀、或大输出被 `| head` 截断，那一批下次原样再来。这是 ParallelA2A 主体在 broker 投递上走过的同一条路（0.1.x 读后即删被审查判为至多一次投递，0.2.1 改为 claim → ack），也继承了同一条边界：几百字节的输出被管道截断时写端毫无察觉，工具挡不住，只能靠说明里的「不要接管道过滤」。消息序号以消息流文件为准而不信 `room.json` 里的拷贝——两处各存一份早晚会漂，主体的「归属表被解析而不是被抄」说的是同一件事。
-- **闸要有逃生口**。额度、主持专属、成员校验三道闸都是硬拒，但「额度用完 + 主持窗口没了」这个组合不能没有出路：`--force` 就是那个出口，说明里写明了什么时候用。`room.json` 读不出来时是一句话而不是 traceback，`delete` 持锁进行，免得并发的 `say` 把目录重建成半残房间。
-- **不防恶意，但防误触**。信任模型和主库一样：同机、协作、名字自报。可这里的参与者是 LLM，它们不作恶但会照抄——看到一行现成的 `close <房间> --as 主持` 就执行的概率不低。所以：主持专属命令要求 `--as` 是主持（`--force` 可越过），工具也不再向非主持打印这类命令；成员只由 `create`/`join` 建立，`--as` 打错会被拒绝而不是悄悄造出一个「在场」的幽灵成员；名字不许含逗号和空格，因为逗号是 `--from`/`--to` 的分隔符。
-- **worktree 是任务的一个属性，不是房间的一种模式**。没加 `--worktree` 的任务和从前完全一样；加了，房间也只多管两件事——目录独占（和领任务是同一把锁）、不落进人的主工作树（拿 `git worktree list` 第一行判定，用户明确指定才 `--allow-main`）。合并、测试、解冲突留给 git 和纪律：worktree 模式下 git 冲突重新成为兜底，主体那套归属表 / 归属闸解的是「没有 git 冲突兜底」的问题，在这里没有用处，所以不是给主体开一个 worktree 副本，而是让 agentchat 多认一个字段。纪律文字跟着 `take` 的输出走，agent 在领到任务那一刻才需要知道。
-- 它不管文件冲突——两个窗口要改同一批文件，那是 ParallelA2A 主体的事；worktree 变体也一样，那种任务应该合成一个、或在那个 worktree 里用主体。
+## Design trade-offs
+
+- **No broker, no A2A protocol.** The main repo's broker is for atomic token arbitration and isolating projects from each other. Here the only atomic operation is "claim a task"; a file lock is enough. "Start first, start exactly one" is exactly why a broker wouldn't fit.
+- **Instructions live in CLI output, not in a doc.** An invited window only sees one invite line. The text `agentchat join` prints is everything it needs. Pitfalls from the standby loop (block in the foreground, terminal budget above wait seconds, don't print to the user before the end) are all in that blob.
+- **Budget is a hard stop, not a hint — and the stop is quota, not time.** Asking an agent to "wrap up after a few rounds" doesn't work, so a spent quota makes the tool refuse `say`. A wall-clock limit would cut slow models and people actually working. So there is no clock by default; it's opt-in.
+- **Task events ride the message stream.** One stream; `read` is everything. Don't teach the agent a second poll on the board.
+- **Repeat rather than lose silently.** `read` prints the whole batch, confirms delivery, then advances the cursor. Kill the process before print, or `| head` a large dump, and that batch comes back next time unchanged. Same path the main repo took on broker delivery (0.1.x deleted on read = at-most-once; 0.2.1 is claim → ack), and the same limit: a few hundred bytes fit in the pipe buffer, the writer already returned success when `head` closes the reader, the tool cannot know. So the instructions say "don't pipe-filter". Sequence numbers come from the message-stream file, not the copy in `room.json` — two copies drift. That's the same rule as "the ownership table is parsed, not copied".
+- **Gates need an escape hatch.** Quota, moderator-only, and member checks all hard-refuse, but "quota gone + moderator window gone" cannot be a dead end: `--force` is that door, and the instructions say when to use it. Unreadable `room.json` is one sentence, not a traceback. `delete` holds the lock so a concurrent `say` can't recreate a half-room.
+- **Not anti-malice; anti-accident.** Trust model matches the main repo: same machine, collaborating, names self-reported. Participants here are LLMs: they don't attack, they copy. Seeing a ready-made `close <room> --as moderator` and running it is not rare. So moderator-only commands require `--as` to be the moderator (`--force` overrides), and the tool no longer prints those commands to non-moderators. Members exist only after `create` / `join`; a wrong `--as` is refused, not turned into a ghost who looks "present". Names cannot contain commas or spaces — comma is the `--from` / `--to` separator.
+- **Worktree is a field on a task, not a room mode.** A task without `--worktree` is unchanged. With it, the room only adds two things: directory exclusivity (same lock as taking a task), and stay out of the human's main worktree (`git worktree list` first line; `--allow-main` only if you said so). Merge, test, conflict go to git and discipline: in worktree mode git conflicts are the safety net again. The main mechanism's table and gate solve "there is no git-conflict safety net", which doesn't apply here, so this is not a worktree fork of the main mechanism — agentchat just recognizes one more field. Discipline text rides `take` output; the agent only needs it the moment it claims the task.
+- It doesn't handle file conflicts. Two windows editing the same files is ParallelA2A's main mechanism. Same for the worktree variant: fold those into one task, or run the main mechanism inside that worktree.
